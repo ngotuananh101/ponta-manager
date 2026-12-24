@@ -1,0 +1,520 @@
+"""Ponta Manager 1.5.0. Local single-host worker, invoked only by the authenticated aaPanel adapter."""
+import sys, os, re, json, time, signal, hashlib, io, contextlib, socket, shutil, secrets, subprocess
+from pathlib import Path
+sys.dont_write_bytecode=True
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import ponta_console as c
+import updater as updates
+from ponta_console import require, Error, run, read, put, say, pm_settings, pm_audit, pm_policy, sections
+HOME=c.PM_HOME
+RUNTIME=Path('/run/pontamanager')
+SNAPS=Path('/var/backups/pontamanager')
+DAEMON=Path('/etc/docker/daemon.json')
+BIN=Path(c.__file__).resolve()
+JOBS=tuple(c.JOBS)
+RELEASE_TASKS=('install_release','revert_release')
+MUTATIONS=RELEASE_TASKS+('remove_cli','cleanup','settings','test','logrotate','timer','ipsum','restore_ipsum','cloudflare','firewall','forward','netbird','zone','backup','restore','deps','nft_install','netcheck')
+READ=('overview','docker','firewall','ipsum','cloudflare','netbird','schedule','logs','settings','backup','health')
+def digest(b):
+    return hashlib.sha256(b).hexdigest()
+
+def token(s):
+    require(isinstance(s,str) and re.fullmatch('[0-9a-f]{32}',s),'Invalid ID')
+    return s
+
+def load(p,default=None):
+    return json.loads(read(p)) if p.exists() else default
+
+def save(path,obj):
+    put(path,json.dumps(obj,ensure_ascii=False),0o600)
+
+def capture(fn,*args):
+    out=io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            fn(*args)
+    except Exception as exc:
+        out.write('⚠ '+str(exc))
+    return c.safe(out.getvalue())[-50000:]
+
+def maybe(fn,default='—'):
+    try:
+        return fn()
+    except Exception:
+        return default
+
+def tail(path,length=28000):
+    if not path.is_file() or path.is_symlink():return ''
+    with path.open('rb') as f:
+        f.seek(max(0,path.stat().st_size-length))
+        return c.safe(f.read(length).decode('utf8','replace'))
+
+def attached():
+    return (c.APP.is_file() and not c.APP.is_symlink() and c.APP.stat().st_uid==0
+            and not c.APP.stat().st_mode&0o022 and os.access(c.APP,os.X_OK)
+            and BIN.read_bytes()==c.APP.read_bytes())
+
+def calendar_rows():
+    result=[]
+    for i,(label,color,state,last,nxt) in enumerate(c.schedule_rows()):
+        ident=(*JOBS,'restore')[i]
+        result.append(dict(key=ident,label=label,state=state,last=last,next=nxt,
+            cal=maybe(lambda:c.calendar(ident)) if ident in JOBS else '5 min',
+            installed=ident in JOBS and (c.UNIT/(c.JOBS[ident]+'.timer')).exists()))
+    return result
+
+def summary():
+    return dict(releases=updates.status(),attached=attached(),rows=calendar_rows(),events=load(HOME/'events.json',[])[:7])
+
+def scope_state():
+    return dict(host=c.host_saved(),forward=c.saved())
+
+def schedule_snapshot():
+    return {t:dict(calendar=c.calendar(t),enabled=c.enabled(v+'.timer'),active=c.active(v+'.timer'))
+            for t,v in c.JOBS.items() if (c.UNIT/(v+'.timer')).exists() and c.managed(c.UNIT/(v+'.timer'))}
+
+def backup():
+    snap=dict(schema=1,time=int(time.time()),settings=pm_settings(),schedules=schedule_snapshot(),**scope_state())
+    key=secrets.token_hex(16)
+    save(SNAPS/(key+'.json'),snap)
+    say('Backup',key)
+
+def daemon_profile():
+    c.regular(DAEMON)
+    data=load(DAEMON,{})
+    require(isinstance(data,dict),'Invalid daemon.json')
+    return data
+
+def forward_status():
+    try:
+        chains,rules=c.inventory()
+    except (Error,ValueError,KeyError,TypeError,OSError) as exc:
+        return dict(chains=[],forwardRows=[],forwardError=str(exc) or 'nftables',detail=str(exc))
+    keys=[k for k,v in chains.items() if c.allowed(k) and v in ('accept','drop')]
+    rows=[dict(key=k,policy=v,editable=k in keys) for k,v in chains.items()]
+    detail='\n'.join(capture(c.explain_order,rules.get(k,[]))+run('nft','-a','list','chain',*k.split(),check=False) for k in keys)
+    return dict(chains=keys,forwardRows=rows,forwardError='',detail=detail)
+
+def get_page(d):
+    tab=d['tab']
+    require(tab in READ,'Invalid page')
+    if tab=='overview':return summary()
+    if tab=='docker':
+        profile=maybe(daemon_profile,{})
+        return dict(df=maybe(c.pm_df,[]),settings=pm_settings(),status=c.docker_state()[1],
+            history=[x for x in load(HOME/'events.json',[]) if x['event']=='docker.space'][:24],
+            driver=profile.get('log-driver','default'),rotation={k:v for k,v in profile.get('log-opts',{}).items() if k in ['max-file','max-size']},
+            report=capture(c.published_report))
+    if tab=='firewall':
+        return dict(**scope_state(),report=capture(c.host_report),**forward_status(),
+            devices=maybe(lambda:[name for _,name in socket.if_nameindex() if name!='lo'],[]),
+            wan=maybe(lambda:json.loads(run('ip','-j','-4','route','show','default'))[0]['dev'],''))
+    if tab=='ipsum':
+        raw=read(c.CACHE)
+        query=d.get('query','').strip()
+        require(len(query)<64,'Query too long')
+        hits=[v for v in raw.splitlines() if query and query in v][:100]
+        return dict(level=pm_settings()['ipsum_level'],cachedLevel=c.cache_level(raw),attached=attached(),count=len(raw.splitlines()),live=c.live(),updated=int(c.CACHE.stat().st_mtime) if raw else 0,
+            matches=hits,report=run('nft','list','chain','inet','ipsum','input',check=False),
+            logs=run('journalctl','-k','-g','IPSUM DROP:','-n','60','--no-pager',check=False))
+    if tab=='cloudflare':
+        txt=tail(c.REAL)
+        return dict(path=str(c.REAL),config=txt,count=txt.count('set_real_ip_from'),check=capture(lambda:say(c.prerequisite('cloudflare'))),updated=int(c.REAL.stat().st_mtime) if txt else 0)
+    if tab=='netbird':
+        nets=maybe(c.nb_networks,{})
+        return dict(connection=maybe(lambda:c.nb_status()[0].get('Management','').split()[0],''),report=capture(c.nb_report),nodes=[dict(id=k,on=set(v)<=c.nb_selected(nets)) for k,v in c.nb_exits(nets).items()],
+            networks=maybe(lambda:c.nb('networks','list')),installed=bool(shutil.which('netbird',path=c.ENV['PATH'])))
+    if tab=='schedule':return dict(rows=calendar_rows(),clock=time.strftime('%Y-%m-%d %H:%M %Z'),attached=attached(),settings=pm_settings())
+    if tab=='logs':
+        key=d.get('key','docker')
+        require(key in JOBS,'Invalid log')
+        return dict(log=tail(c.LOG[key]),events=load(HOME/'events.json',[]))
+    if tab=='backup':
+        snaps=sorted(SNAPS.glob('*.json'),key=lambda f:f.stat().st_mtime,reverse=True)
+        return [dict(id=f.stem,ts=int(f.stat().st_mtime),size=f.stat().st_size) for f in snaps if re.fullmatch('[0-9a-f]{32}',f.stem)]
+    if tab=='health':return dict(report=capture(c.status,'all',True))
+    return dict(releases=updates.status(),settings=pm_settings(),attached=attached(),cli=maybe(lambda:run(c.APP,'--version')) if attached() else '—',
+        zone=maybe(c.system_zone),mail=Path('/usr/sbin/sendmail').is_file())
+
+def fw_config(d):
+    scope=d['scope']
+    require(scope in ('vps','docker','both'),'Invalid scope')
+    old=c.host_saved()
+    parts=list(sections(old))
+    action=d['mode']
+    require(action in ('remove','accept','drop','restrict','delete','interfaces','proxy','unproxy','policy'),'Invalid rule')
+    if action in ('interfaces','proxy','unproxy'):
+        require(scope=='docker' and parts[1],'Select an existing Docker scope')
+    for idx in ([0,1] if scope=='both' else [int(scope=='docker')]):
+        prev=parts[idx]
+        if action=='remove':
+            parts[idx]=None
+            continue
+        if not prev and action=='delete':continue
+        part=dict(prev,ports=dict(prev['ports'])) if prev else dict(ports={},policy='drop' if idx else 'accept')
+        if idx and (not prev or action=='interfaces'):
+            part['wan']=c.iface_names(d['wan'])
+            require(set(part['wan'])<={v for _,v in socket.if_nameindex()},'Invalid WAN')
+            part['bridges']=c.iface_names(d['bridges'],True)
+        if idx and (not prev or action=='proxy'):
+            part['proxy_group']=c.proxy_probe()
+        if action=='policy':
+            part['policy']=d['policy']
+        elif action=='unproxy':part.pop('proxy_group',None)
+        elif action not in ('interfaces','proxy'):
+            require(d['proto'] in ('tcp','udp','both'),'Invalid protocol')
+            value=c.host_sources(d['sources']) if action=='restrict' else action
+            for port in c.host_ports(d['ports']):
+                for proto in (['tcp','udp'] if d['proto']=='both' else [d['proto']]):
+                    key=proto+'/'+str(port)
+                    if action=='delete':part['ports'].pop(key,None)
+                    else:part['ports'][key]=value
+        parts[idx]=part
+    return {'vps':parts[0],'docker':parts[1]} if parts[1] else parts[0]
+
+def validate_forward(cfg):
+    require(isinstance(cfg,dict) and set(cfg)<={'mode','wan','chain','policy_open','placement'},'Invalid forward')
+    require(cfg.get('mode') in ('open','docker','off'),'Invalid FORWARD mode')
+    require(isinstance(cfg.get('chain'),str) and c.allowed(cfg['chain']),'FORWARD unavailable')
+    c.validate_fw(cfg)
+    if cfg['mode']=='docker':
+        require(cfg['wan'] in {v for _,v in socket.if_nameindex()},'Invalid interface')
+        c.iface_names(cfg['wan'])
+    return cfg
+
+def restore_data(d):
+    snap=load(SNAPS/(token(d['id'])+'.json'))
+    require(snap and snap['schema']==1,'Backup missing')
+    section=d['section']
+    require(section in ('host','forward','settings','schedules'),'Invalid section')
+    return snap[section]
+
+def fw_plan(cfg):
+    old=c.host_saved()
+    require(cfg!=old,'No changes')
+    if cfg is not None:c.host_validate(cfg)
+    if sections(old)[0]!=sections(cfg)[0]:c.host_ssh_guard(sections(cfg)[0])
+    batch=c.host_batch(cfg,c.host_live())
+    if batch:c.nft(batch,True)
+    port=maybe(lambda:int(read(Path('/www/server/panel/data/port.pl'))),None)
+    vps=sections(cfg)[0]
+    access=vps['ports'].get('tcp/'+str(port),vps['policy']) if vps and port else None
+    report={'panelTCP':port,'panelRule':access}
+    if access=='drop':
+        report['warning']='Direct aaPanel access will be blocked. Kiểm tra đường truy cập aaPanel dự phòng.'
+    return dict(old=old,cfg=cfg,preview=batch,**report)
+
+def forward_plan(cfg):
+    cfg=validate_forward(dict(cfg))
+    if cfg['mode']=='open':cfg['policy_open']=True
+    if cfg['mode']=='docker':cfg['placement']='before-deny'
+    previous=c.saved()
+    require(not previous or previous['chain']==cfg['chain'],'FORWARD saved chain mismatch')
+    require(cfg['mode']!='off' or previous,'No saved forward')
+    snapshot=c.inventory()
+    require(cfg['chain'] in snapshot[0],'FORWARD unavailable')
+    batch=c.plan(cfg,snapshot)
+    if batch:c.nft(batch,True)
+    return dict(cfg=cfg,old=c.saved(),preview=batch)
+
+def removal_plan():
+    require(attached(),'CLI installation incomplete')
+    check_pending()
+    for path in (c.FW,c.FWUNIT,c.FWHOOK,c.HOST_CFG,c.HOST_UNIT,c.HOST_HOOK,c.PROXY_HOOK):
+        require(not path.exists() and not path.is_symlink(),'CLI required by firewall: '+str(path))
+    schedules={}
+    for key,base in c.JOBS.items():
+        timer=c.UNIT/(base+'.timer')
+        if not timer.exists():continue
+        files=c.unit_files(key,c.calendar(key),False)
+        c.check_units(files)
+        require(c.EXEC+' _scheduled '+key in read(c.UNIT/(base+'.service')),'Unmanaged scheduler: '+key)
+        schedules[key]=c.calendar(key)
+    require('ipsum' in schedules or not any(p.exists() for p in
+        (c.HOOK,c.UNIT/(c.REST+'.timer'),c.UNIT/(c.REST+'.service'))),'Check IPsum restore units first')
+    return dict(cli=str(c.APP),version=c.VERSION,schedules=schedules)
+
+def plan(d):
+    op=d['task']
+    require(op in MUTATIONS,'Unsupported operation')
+    if op in ('firewall','forward','timer','restore'):
+        require(attached(),'CLI installation incomplete')
+    if op in RELEASE_TASKS:return updates.plan(d)
+    if op=='remove_cli':return removal_plan()
+    if op=='cleanup':
+        types=d['types']
+        days=d['days']
+        candidates=pm_policy(types,days,pm_settings()['protect'])
+        require(len(candidates)<=2000,'Too many objects. Increase retention or narrow selection.')
+        return dict(types=types,days=days,deep=d.get('deep') is True,candidates=candidates)
+    if op=='settings':return pm_settings({**d['settings'],'ipsum_level':pm_settings()['ipsum_level']})
+    if op=='ipsum':
+        old=pm_settings()['ipsum_level']
+        level=d.get('level',old)
+        pm_settings({'ipsum_level':level})
+        if old!=level and c.APP.exists():require(attached(),'CLI installation incomplete')
+        return dict(level=level,previous=old)
+    if op=='test':
+        require(pm_settings()['email'] and Path('/usr/sbin/sendmail').is_file(),'Configure email and sendmail first')
+        return dict(to=pm_settings()['email'])
+    if op=='logrotate':
+        mb,count=d['mb'],d['count']
+        require(type(mb)is int and type(count)is int and 1<=mb<=4096 and 1<=count<=100,'Invalid size/count')
+        cfg=daemon_profile()
+        require(cfg.get('log-driver','json-file') in ('json-file','local'),'Unsupported logging driver')
+        return dict(mb=mb,count=count,original=digest(DAEMON.read_bytes()) if DAEMON.exists() else None)
+    if op=='timer':
+        action,t=d['mode'],d['key']
+        require(t in JOBS and action in ('install','enable','disable','uninstall','schedule'),'Invalid timer')
+        cal=d['cal'] if action=='schedule' else c.calendar(t)
+        c.validate_calendar(cal)
+        return dict(action=action,key=t,calendar=cal)
+    if op=='firewall':return fw_plan(fw_config(d))
+    if op=='forward':
+        cfg=dict(mode=d['mode'],chain=d['chain'])
+        if cfg['mode']=='docker':cfg['wan']=d['wan']
+        return forward_plan(cfg)
+    if op=='netbird':
+        mode=d['mode']
+        require(mode in ('up','down','install','exit','off'),'Invalid NetBird action')
+        if mode in ('off','exit'):
+            rows=c.nb_networks()
+            wanted=c.nb_exits(rows).get(d.get('target')) if mode=='exit' else []
+            require(wanted is not None,'Unknown exit node')
+            return dict(mode=mode,target=wanted,current=sorted(c.nb_selected(rows)),private=sorted(c.nb_selected(rows,False)))
+        return dict(mode=mode)
+    if op=='restore':
+        section=d['section']
+        data=restore_data(d)
+        if section=='host':return fw_plan(data)
+        if section=='forward':
+            if not data:
+                require(c.saved(),'No saved forward')
+                data=dict(mode='off',chain=c.saved()['chain'])
+            return forward_plan(data)
+        if section=='settings':return pm_settings(data)
+        for k,v in data.items():
+            require(k in JOBS and (c.UNIT/(c.JOBS[k]+'.timer')).is_file(),'Install timer first: '+k)
+            c.validate_calendar(v['calendar'])
+        require(data,'No timers in snapshot')
+        return data
+    if op=='netcheck':
+        target=d.get('target','').strip()
+        require(not target or re.fullmatch(r'[\w][\w.-]{0,200}',target),'Invalid container')
+        return dict(target=target or None)
+    return dict(operation=op)
+
+def write_daemon(plan):
+    with c.lock('pontamanager-rotation'):
+        cfg=daemon_profile()
+        prev=DAEMON.read_bytes() if DAEMON.exists() else None
+        require((digest(prev) if prev else None)==plan['original'],'daemon.json changed')
+        cfg.setdefault('log-opts',{}).update({'max-size':str(plan['mb'])+'m','max-file':str(plan['count'])})
+        cfg.setdefault('log-driver','json-file')
+        path=HOME/'daemon.check.json'
+        save(path,cfg)
+        try:
+            run('dockerd','--validate','--config-file',path)
+            if prev is not None:put(SNAPS/('daemon-'+secrets.token_hex(8)+'.bak'),prev,0o600)
+            save(DAEMON,cfg)
+        finally:path.unlink(missing_ok=True)
+    say('daemon.json saved. Restart Docker separately, then recreate containers to apply.')
+
+def apply(d,p,chosen):
+    op=d['task']
+    if op in RELEASE_TASKS:return updates.apply(d,p)
+    if op=='remove_cli':
+        require(removal_plan()==p,'State changed. Preview again.')
+        backup()
+        if p['schedules']:c.configure('uninstall','all')
+        with c.lock('ponta-maintenance-manager'):
+            require(not removal_plan()['schedules'],'Check remaining timers')
+            with c.transaction([c.APP]):c.put(c.APP,None)
+    elif op=='cleanup':
+        require(isinstance(chosen,list) and len(chosen)==len(set(chosen)) and all(type(i)is int and 0<=i<len(p['candidates']) for i in chosen),'Invalid selection')
+        require(chosen or 'builder' in p['types'],'Select at least one object')
+        c.pm_clean(p['types'],p['days'],[p['candidates'][i] for i in chosen],p['deep'])
+    elif op=='settings':save(c.PM_PREF,p)
+    elif op=='test':pass
+    elif op=='logrotate':write_daemon(p)
+    elif op=='ipsum':
+        c.job('ipsum',level=p['level'])
+        if p['level']!=p['previous']:save(c.PM_PREF,pm_settings({**pm_settings(),'ipsum_level':p['level']}))
+    elif op=='restore_ipsum':c.job('ipsum','restore')
+    elif op=='cloudflare':c.job('cloudflare')
+    elif op=='netcheck':c.netcheck(p['target'])
+    elif op=='timer':c.configure(p['action'],p['key'],p['calendar'])
+    elif op=='zone':c.set_vietnam_zone()
+    elif op=='deps':c.execute('deps',yes=True)
+    elif op=='nft_install':
+        subprocess.run(['apt-get','update'],check=True,env=c.ENV)
+        subprocess.run(['apt-get','install','--no-remove','-y','nftables','iproute2'],check=True,env=c.ENV)
+    elif op=='netbird':
+        if p['mode'] in ('exit','off'):c.nb_trial(c.nb_networks(),p['target'])
+        else:c.nb_action(p['mode'])
+    elif op=='firewall':c.host_trial(p['old'],p['cfg'])
+    elif op=='forward':c.trial(p['cfg'])
+    elif op=='backup':backup()
+    elif op=='restore':
+        backup()
+        if d['section']=='host':c.host_trial(p['old'],p['cfg'])
+        elif d['section']=='forward':c.trial(p['cfg'])
+        elif d['section']=='settings':save(c.PM_PREF,p)
+        else:
+            for k,v in p.items():
+                c.configure('schedule',k,v['calendar'])
+                c.configure('enable' if v['enabled'] else 'disable',k)
+                if v['active']!=v['enabled']:run(*c.SYS,'start' if v['active'] else 'stop',c.JOBS[k]+'.timer')
+
+def check_pending():
+    require(not any(x.exists() for x in [c.HOST_PENDING,c.TRIAL,c.NB_PENDING]),'Finish the existing network trial first')
+
+def worker(key):
+    folder=RUNTIME/token(key)
+    status=folder/'state'
+    def progress(phase,**data):
+        save(status,dict(id=key,task=op,phase=phase,updated=time.time(),**data))
+    def decision(prompt):
+        require('LUU' in prompt,'Unsupported input request')
+        trial=next((x for x in (c.HOST_PENDING,c.TRIAL,c.NB_PENDING) if x.exists()),None)
+        require(trial,'Trial ended')
+        state=load(trial)
+        end=state.get('deadline',nb_end[0])-2
+        progress('trial',until=time.time()+max(0,end-time.monotonic()))
+        while time.monotonic()<end and trial.exists():
+            choice=read(folder/'choice')
+            if choice=='keep':
+                progress('saving')
+                return 'LUU'
+            if choice=='undo':break
+            time.sleep(.4)
+        progress('undo')
+        undone[0]=True
+        return ''
+    nb_end=[0]
+    undone=[False]
+    def arm(state):
+        nb_end[0]=time.monotonic()+120
+        return real_arm(state)
+    real_arm=c.nb_arm
+    c.nb_arm=arm
+    c.confirm=lambda message,*a,**kw:say(message)
+    c.input=decision
+    c.root()
+    signal.signal(signal.SIGTERM,c.interrupted)
+    data=load(folder/'request')
+    d=data['request']
+    op=d['task']
+    with (folder/'output').open('w') as stream:
+        os.dup2(stream.fileno(),1)
+        os.dup2(stream.fileno(),2)
+        try:
+            with c.lock('pontamanager-change'):
+                progress('running')
+                check_pending()
+                if op!='cleanup':
+                    require(plan(d)==data['plan'],'State changed. Preview again.')
+                say('▶',op)
+                apply(d,data['plan'],data.get('chosen',[]))
+                pm_audit(op,True,'Rollback' if undone[0] else 'OK')
+                say('↶ Rollback' if undone[0] else '✓ OK')
+                progress('rolledback' if undone[0] else 'done')
+        except BaseException as exc:
+            say('✕',exc)
+            pm_audit(op,False,str(exc) if op!='netbird' else 'NetBird error')
+            progress('error')
+        finally:
+            (folder/'request').unlink(missing_ok=True)
+
+def sweep():
+    for f in RUNTIME.iterdir():
+        try:age=time.time()-f.stat().st_mtime
+        except FileNotFoundError:continue
+        if re.fullmatch('[0-9a-f]{32}',f.name) and f.is_dir() and age>86400:
+            shutil.rmtree(f)
+        elif f.suffix=='.ticket' and age>1800:f.unlink(missing_ok=True)
+
+def owned_job(key,owner):
+    folder=RUNTIME/token(key)
+    require(read(folder/'owner')==owner,'Unknown job')
+    return folder
+
+def dispatch(d):
+    op=d['op']
+    owner=digest(token(d['_owner'][:32]).encode()+d['_owner'][32:].encode())
+    if op=='release_check':
+        try:updates.refresh()
+        except Exception:pass
+        return updates.status()
+    if op=='page':return get_page(d)
+    if op=='prepare':
+        sweep()
+        check_pending()
+        data=d['params']
+        preview=plan(data)
+        key=secrets.token_hex(16)
+        save(RUNTIME/(key+'.ticket'),dict(owner=owner,request=data,plan=preview,ts=time.time()))
+        return dict(key=key,plan=preview)
+    if op=='start':
+        key=token(d['id'])
+        with c.lock('pontamanager-ticket'):
+            file=RUNTIME/(key+'.ticket')
+            ticket=load(file)
+            require(ticket and ticket['owner']==owner and 0<=time.time()-ticket['ts']<=600,'Preview expired')
+            require(d.get('confirmed') is True,'Confirmation required')
+            folder=RUNTIME/key
+            folder.mkdir(mode=0o700)
+            ticket['chosen']=d.get('chosen',[])
+            save(folder/'request',ticket)
+            put(folder/'owner',owner,0o600)
+            save(folder/'state',dict(phase='queued',task=ticket['request']['task'],id=key,updated=time.time()))
+            file.unlink()
+            run('systemd-run','--quiet','--collect','--unit=pontamanager-'+key,
+                '--property=RuntimeMaxSec=3600','--property=UMask=0077',
+                '--setenv=DEBIAN_FRONTEND=noninteractive','/usr/bin/python3','-I','-u',Path(__file__).resolve(),'worker',key)
+            put(RUNTIME/(owner+'.latest'),key,0o600)
+        return dict(id=key)
+    if op=='poll':
+        key=d.get('id') or read(RUNTIME/(owner+'.latest'))
+        if not key or not (RUNTIME/token(key)).is_dir():return {}
+        folder=owned_job(key,owner)
+        state=load(folder/'state')
+        state['remaining']=max(0,int(state.get('until',0)-time.time()))
+        state['log']=tail(folder/'output',18000)
+        if state['phase'] in ('running','queued','trial','saving','undo') and time.time()-state['updated']>12:
+            if not c.active('pontamanager-'+key+'.service') and load(folder/'state')=={k:v for k,v in state.items() if k not in ('remaining','log')}:
+                state['phase']='error'
+                state['log']+='\nWorker stopped. Check systemd journal and active rules.'
+        return state
+    if op=='decision':
+        folder=owned_job(d['id'],owner)
+        state=load(folder/'state')
+        require(state['phase']=='trial' and state['until']>time.time(),'Trial ended')
+        require(d['choice'] in ('keep','undo'),'Invalid decision')
+        with c.lock('pontamanager-choice'):
+            require(not (folder/'choice').exists(),'Decision already submitted')
+            put(folder/'choice',d['choice'],0o600)
+        return True
+    raise Error('Unsupported operation')
+
+def main():
+    os.umask(0o077)
+    c.root()
+    for directory in (RUNTIME,HOME,SNAPS):
+        directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+        require(not directory.is_symlink() and directory.stat().st_uid==0 and not directory.stat().st_mode&0o077,'Unsafe directory')
+    if sys.argv[1:]==['check-release']:
+        updates.refresh()
+        return
+    if sys.argv[1:2]==['worker']:
+        worker(sys.argv[2])
+        return
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            value=dispatch(json.load(sys.stdin))
+        response={'ok':True,'data':value,'notes':out.getvalue()[-2000:]}
+    except Exception as exc:
+        response={'ok':False,'error':str(exc)[:1500]}
+    print(json.dumps(response,ensure_ascii=True))
+
+if __name__=='__main__':main()

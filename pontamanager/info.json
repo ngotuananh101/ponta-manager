@@ -1,0 +1,11 @@
+{
+  "name": "pontamanager",
+  "title": "Ponta Manager",
+  "ps": "Single-server maintenance, Docker, firewall, IPsum, Cloudflare, NetBird and backups",
+  "versions": "1.5.0",
+  "checks": "/usr/local/lib/pontamanager/manager.py",
+  "author": "Ponta",
+  "home": "https://github.com/ngotuananh101/ponta-manager",
+  "type": 0,
+  "display": 1
+}
