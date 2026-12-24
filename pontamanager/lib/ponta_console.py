@@ -805,8 +805,8 @@ def status(t, health=False):
         say("Đang thử FORWARD • chờ xác nhận")
     for p in [Path("/etc/crontab"), Path("/var/spool/cron/crontabs/root"), *Path("/etc/cron.d").glob("*")]:
         if (
-            p.is_file()
-            and os.access(p, os.R_OK)
+            os.access(p, os.R_OK)
+            and p.is_file()
             and re.search(
                 r"(?m)^(?!\s*#).*(clean-docker\.sh|auto_ipsum_nft\.sh|cloudflare\.sh|ponta-maintenance run)",
                 read(p),
