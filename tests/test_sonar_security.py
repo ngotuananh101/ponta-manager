@@ -28,14 +28,14 @@ class SecurityTests(unittest.TestCase):
         for name in ("../outside", "link", "fifo", "loose", "hard"):
             with self.subTest(name=name), self.assertRaises((p.Error, OSError)):
                 with p.lock(name):
-                    self.fail("Unsafe lock acquired")
+                    pass
         self.assertEqual(target.read_text(), "unchanged")
 
     def test_lock_requires_private_directory(self):
         self.directory.chmod(0o755)
         with self.assertRaises(p.Error):
             with p.lock("unsafe-directory"):
-                self.fail("Insecure directory accepted")
+                pass
         self.assertFalse((self.directory / "unsafe-directory.lock").exists())
 
     def test_lock_preserves_name_and_exclusion(self):
@@ -43,7 +43,7 @@ class SecurityTests(unittest.TestCase):
             self.assertTrue((self.directory / "safe.lock").is_file())
             with self.assertRaises(p.Error):
                 with p.lock("safe"):
-                    self.fail("Already-locked file acquired")
+                    pass
         with p.lock("safe"):
             pass
 

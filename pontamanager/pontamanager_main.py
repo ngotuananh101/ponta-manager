@@ -8,6 +8,8 @@ from flask import request, session
 
 class pontamanager_main:
     def rpc(self, args):
+        # aaPanel supplies args; read only Flask's authenticated HTTP request.
+        del args
         try:
             if request.method != 'POST' or request.headers.get('X-Requested-With') != 'XMLHttpRequest':
                 raise ValueError('POST / XMLHttpRequest required')

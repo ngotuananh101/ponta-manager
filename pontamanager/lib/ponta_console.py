@@ -78,6 +78,18 @@ import textwrap
 import time
 
 VERSION = "3.5.1-pm1.5.0"
+TIMER_SUFFIX = '.timer'
+SERVICE_SUFFIX = '.service'
+PYTHON_BIN = '/usr/bin/python3'
+HTTPS_ONLY = '=https'
+INVALID_TASK = 'Tác vụ không hợp lệ.'
+SYSTEMD_UNIT_OPTION = '--unit='
+SYSTEMD_TIMER_ACCURACY = '--timer-property=AccuracySec=1s'
+SYSTEMD_RESTART_ON_FAILURE = '--property=Restart=on-failure'
+OVERVIEW_TITLE = 'Tổng quan'
+UNMANAGED_LABEL = 'Chưa quản lý'
+NFT_ADD_CHAIN = 'add chain '
+DANGLING_FILTER = 'dangling=true'
 HISTORY = Path("/var/lib/ponta-console/history")
 SCHEDULE_LABELS = {"docker": "Lịch dọn Docker", "ipsum": "Lịch IPsum", "cloudflare": "Lịch Cloudflare"}
 APP = Path("/usr/local/sbin/ponta-console")
@@ -90,11 +102,7 @@ MARK = "# Managed by ponta-maintenance"
 OWN = "# Managed by ponta-console"
 JOBS = {"docker": "ponta-docker-clean", "ipsum": "ipsum-nft", "cloudflare": "ponta-cloudflare-realip"}
 CAL = {"docker": "*-*-* 03:00:00", "ipsum": "*-*-* 00,06,12,18:00:00", "cloudflare": "*-*-* 04:00:00"}
-LOG = dict(
-    docker=Path("/var/log/ponta-maintenance/docker.log"),
-    ipsum=Path("/var/log/ipsum-nft/ipsum.log"),
-    cloudflare=Path("/var/log/cf_realip.log"),
-)
+LOG = {'docker': Path("/var/log/ponta-maintenance/docker.log"), 'ipsum': Path("/var/log/ipsum-nft/ipsum.log"), 'cloudflare': Path("/var/log/cf_realip.log")}
 REST = "ipsum-nft-restore"
 HOOK = UNIT / "nftables.service.d/90-ipsum-restore.conf"
 FW = Path("/etc/ponta-console/forward.json")
@@ -112,7 +120,7 @@ ENV = dict(
     SYSTEMD_COLORS="0",
     SYSTEMD_PAGER="cat",
 )
-for key in list(ENV):
+for key in ENV.copy():
     if key.startswith(("DOCKER_", "PYTHON", "NB_", "WT_")) or key in ("SYSTEMD_HOST", "SYSTEMD_MACHINE"):
         ENV.pop(key)
 JOBLOG = None
@@ -261,6 +269,31 @@ def set_state(unit, state):
         run(*SYS, "start" if ac else "stop", unit)
 
 
+def restore_unit_states(states):
+    for u, s in states.items():
+        if (UNIT / u).exists():
+            set_state(u, s)
+            if s[1] and u.endswith(TIMER_SUFFIX):
+                run(*SYS, "restart", u)
+
+
+def restore_transaction(original, states):
+    for u in states:
+        if not states[u][0]:
+            run(*SYS, "disable", u, check=False)
+        if u.endswith(TIMER_SUFFIX) and not states[u][1]:
+            run(*SYS, "stop", u, check=False)
+    for p, c in original.items():
+        if c:
+            put(p, c.read_bytes(), stat.S_IMODE(c.stat().st_mode))
+            os.chown(p, c.stat().st_uid, c.stat().st_gid)
+        else:
+            put(p, None)
+    if states:
+        run(*SYS, "daemon-reload")
+    restore_unit_states(states)
+
+
 @contextlib.contextmanager
 def transaction(paths, units=()):
     # Back up only the paths this transaction is allowed to touch.
@@ -286,24 +319,7 @@ def transaction(paths, units=()):
         yield states
     except BaseException:
         say("Đang hoàn tác cấu hình…")
-        for u in states:
-            if not states[u][0]:
-                run(*SYS, "disable", u, check=False)
-            if u.endswith(".timer") and not states[u][1]:
-                run(*SYS, "stop", u, check=False)
-        for p, c in original.items():
-            if c:
-                put(p, c.read_bytes(), stat.S_IMODE(c.stat().st_mode))
-                os.chown(p, c.stat().st_uid, c.stat().st_gid)
-            else:
-                put(p, None)
-        if states:
-            run(*SYS, "daemon-reload")
-        for u, s in states.items():
-            if (UNIT / u).exists():
-                set_state(u, s)
-                if s[1] and u.endswith(".timer"):
-                    run(*SYS, "restart", u)
+        restore_transaction(original, states)
         raise
 
 
@@ -319,7 +335,7 @@ def install_app():
     require(not TRIAL.exists(), "Hãy kết thúc lần thử FORWARD trước khi nâng cấp.")
     with transaction([APP]):
         put(APP, src, 0o755)
-        require(run("/usr/bin/python3", "-I", APP, "--version") == VERSION, "Bản cài không hợp lệ.")
+        require(run(PYTHON_BIN, "-I", APP, "--version") == VERSION, "Bản cài không hợp lệ.")
     say("Đã cài", APP)
 
 
@@ -338,9 +354,9 @@ def fetch(url, size):
             "curl",
             "-fsSL",
             "--proto",
-            "=https",
+            HTTPS_ONLY,
             "--proto-redir",
-            "=https",
+            HTTPS_ONLY,
             "--retry",
             "3",
             "--retry-max-time",
@@ -444,7 +460,7 @@ def ipsum(action, level=None):
                     staged = Path(d) / "validated"
                     put(staged, "\n".join(ips) + "\n", 0o640)
                     nft(ipsum_batch(ips))
-                    meta=dict(level=level,sha256=hashlib.sha256(staged.read_bytes()).hexdigest())
+                    meta={'level': level, 'sha256': hashlib.sha256(staged.read_bytes()).hexdigest()}
                     os.replace(staged, CACHE)
                     put(CACHE.with_suffix('.level.json'),json.dumps(meta),0o640)
     else:
@@ -564,7 +580,7 @@ def selected(t):
         return ["ipsum"]
     if t == "cloudflare":
         return ["cloudflare"]
-    raise Error("Tác vụ không hợp lệ.")
+    raise Error(INVALID_TASK)
 
 
 def job_base(t):
@@ -575,19 +591,19 @@ def job_base(t):
         return "ipsum-nft"
     if t == "cloudflare":
         return "ponta-cloudflare-realip"
-    raise Error("Tác vụ không hợp lệ.")
+    raise Error(INVALID_TASK)
 
 
 def unit_paths(t):
     base = job_base(t)
-    paths = [UNIT / (base + ".service"), UNIT / (base + ".timer")]
+    paths = [UNIT / (base + SERVICE_SUFFIX), UNIT / (base + TIMER_SUFFIX)]
     if t == "ipsum":
-        paths.extend((UNIT / (REST + ".service"), UNIT / (REST + ".timer"), HOOK))
+        paths.extend((UNIT / (REST + SERVICE_SUFFIX), UNIT / (REST + TIMER_SUFFIX), HOOK))
     return paths
 
 
 def calendar(t):
-    p = UNIT / (job_base(t) + ".timer")
+    p = UNIT / (job_base(t) + TIMER_SUFFIX)
     if not p.exists():
         return CAL[t]
     lines = re.findall(r"^OnCalendar=(.+)$", read(p), re.M)
@@ -612,7 +628,7 @@ def unit_files(t, cal, hook):
         dep += "\nAfter=nftables.service ufw.service firewalld.service"
         boot = "OnBootSec=1min\n"
     f = {
-        UNIT / (base + ".service"): f"""{MARK}
+        UNIT / (base + SERVICE_SUFFIX): f"""{MARK}
 [Unit]
 Description=Ponta Console - {t}
 {dep}
@@ -622,7 +638,7 @@ UMask=0027
 ExecStart={EXEC} _scheduled {t}
 TimeoutStartSec={"30min" if t == "docker" else "8min"}
 """,
-        UNIT / (base + ".timer"): f"""{MARK}
+        UNIT / (base + TIMER_SUFFIX): f"""{MARK}
 [Unit]
 Description=Ponta Console timer - {t}
 [Timer]
@@ -635,7 +651,7 @@ WantedBy=timers.target
 """,
     }
     if t == "ipsum":
-        f[UNIT / (REST + ".service")] = f"""{MARK}
+        f[UNIT / (REST + SERVICE_SUFFIX)] = f"""{MARK}
 [Unit]
 Description=Ponta IPsum recovery
 After=nftables.service ufw.service firewalld.service
@@ -644,7 +660,7 @@ Type=oneshot
 ExecStart={EXEC} _ensure-ipsum
 TimeoutStartSec=4min
 """
-        f[UNIT / (REST + ".timer")] = f"""{MARK}
+        f[UNIT / (REST + TIMER_SUFFIX)] = f"""{MARK}
 [Unit]
 Description=Ponta IPsum check
 [Timer]
@@ -668,12 +684,12 @@ def check_units(files):
         regular(p)
         if p.exists():
             require(managed(p), f"Không ghi đè cấu hình chưa nhận diện: {p}")
-        if p.suffix in (".service", ".timer"):
+        if p.suffix in (SERVICE_SUFFIX, TIMER_SUFFIX):
             for base in (UNIT, Path("/run/systemd/system"), Path("/usr/lib/systemd/system")):
                 require(not list((base / (p.name + ".d")).glob("*.conf")), f"Có override cho {p.name}.")
                 if base != UNIT:
                     require(not (base / p.name).exists(), f"Trùng unit {base / p.name}")
-            if p.suffix == ".service":
+            if p.suffix == SERVICE_SUFFIX:
                 require(
                     run(*SYS, "show", p.name, "-p", "ActiveState", "--value", check=False)
                     in ("", "inactive", "failed"),
@@ -700,7 +716,7 @@ def rotation_path(t):
         return Path("/etc/logrotate.d/ipsum-nft")
     if t == "cloudflare":
         return Path("/etc/logrotate.d/ponta-maintenance-cloudflare")
-    raise Error("Tác vụ không hợp lệ.")
+    raise Error(INVALID_TASK)
 
 
 def rotation(t):
@@ -725,6 +741,83 @@ def rotation(t):
     }
 
 
+def configure_install(k, paths, targets, changes, desired):
+    say(k, prerequisite(k))
+    current_calendar = calendar(k)
+    validate_calendar(current_calendar)
+    files = unit_files(k, current_calendar, native())
+    files.update(rotation(k))
+    rot = rotation_path(k)
+    if rot in files:
+        paths.append(rot)
+    check_units(paths)
+    for p in paths:
+        if p.suffix == TIMER_SUFFIX:
+            desired[p.name] = (enabled(p.name), active(p.name)) if p.exists() else (True, True)
+    for p in paths:
+        targets.append(p)
+        changes[p] = files[p]
+
+
+def configure_uninstall(paths, targets, changes, desired):
+    for p in paths:
+        if p.exists():
+            targets.append(p)
+            changes[p] = None
+            if p.suffix == TIMER_SUFFIX:
+                desired[p.name] = (False, False)
+
+
+def configure_existing(action, k, timer, cal, targets, changes, desired):
+    require((UNIT / (job_base(k) + SERVICE_SUFFIX)).exists(), "Thiếu service " + k)
+    if action == "schedule":
+        validate_calendar(cal)
+        p = UNIT / timer
+        targets.append(p)
+        changes[p] = re.sub(
+            r"^OnCalendar=.*$", lambda m: "OnCalendar=" + cal, read(p), flags=re.M
+        )
+        desired[timer] = (enabled(timer), active(timer))
+    else:
+        desired[timer] = (action == "enable", action == "enable")
+
+
+def apply_configuration(action, targets, changes, desired):
+    with transaction(targets, desired):
+        if action == "uninstall":
+            for u in desired:
+                run(*SYS, "disable", "--now", u)
+            check_units(targets)
+        for p in targets:
+            put(p, changes[p])
+        if action in ("schedule", "install"):
+            run(
+                "systemd-analyze", "verify", *[p for p in targets if p.suffix in (TIMER_SUFFIX, SERVICE_SUFFIX)]
+            )
+        if action == "install":
+            run("logrotate", "-d", "/etc/logrotate.conf")
+        run(*SYS, "daemon-reload")
+        if action != "uninstall":
+            for u, state in desired.items():
+                set_state(u, state)
+                if state[1] and action == "schedule":
+                    run(*SYS, "restart", u)
+                require((enabled(u), active(u)) == state, "Trạng thái timer không đúng: " + u)
+        say("Đã cập nhật:", ", ".join(desired))
+
+
+def configuration_notices(action, t, desired):
+    if action == "install" and not active("logrotate.timer"):
+        say("Lưu ý: logrotate.timer chưa chạy, kiểm tra cron hoặc timer xoay log.")
+    if action == "install" and "ipsum" in selected(t) and desired["ipsum-nft.timer"][1]:
+        if not live():
+            if CACHE.exists():
+                job("ipsum", "restore")
+            else:
+                run(*SYS, "start", "--no-block", "ipsum-nft.service")
+                say("Đã yêu cầu cập nhật IPsum. Xem log để kiểm tra.")
+
+
 def configure(action, t, cal=None):
     root()
     with lock("ponta-maintenance-manager"):
@@ -733,7 +826,7 @@ def configure(action, t, cal=None):
         targets = []
         desired = {}
         for k in selected(t):
-            timer = job_base(k) + ".timer"
+            timer = job_base(k) + TIMER_SUFFIX
             exists = (UNIT / timer).exists()
             if action == "uninstall" and not exists:
                 say("Bỏ qua", k)
@@ -742,74 +835,17 @@ def configure(action, t, cal=None):
             paths = unit_paths(k)
             check_units(paths)
             if action == "install":
-                say(k, prerequisite(k))
-                current_calendar = calendar(k)
-                validate_calendar(current_calendar)
-                files = unit_files(k, current_calendar, native())
-                files.update(rotation(k))
-                rot = rotation_path(k)
-                if rot in files:
-                    paths.append(rot)
-                check_units(paths)
-                for p in paths:
-                    if p.suffix == ".timer":
-                        desired[p.name] = (enabled(p.name), active(p.name)) if p.exists() else (True, True)
-                for p in paths:
-                    targets.append(p)
-                    changes[p] = files[p]
+                configure_install(k, paths, targets, changes, desired)
             elif action == "uninstall":
-                for p in paths:
-                    if p.exists():
-                        targets.append(p)
-                        changes[p] = None
-                        if p.suffix == ".timer":
-                            desired[p.name] = (False, False)
+                configure_uninstall(paths, targets, changes, desired)
             else:
-                require((UNIT / (job_base(k) + ".service")).exists(), "Thiếu service " + k)
-                if action == "schedule":
-                    validate_calendar(cal)
-                    p = UNIT / timer
-                    targets.append(p)
-                    changes[p] = re.sub(
-                        r"^OnCalendar=.*$", lambda m: "OnCalendar=" + cal, read(p), flags=re.M
-                    )
-                    desired[timer] = (enabled(timer), active(timer))
-                else:
-                    desired[timer] = (action == "enable", action == "enable")
+                configure_existing(action, k, timer, cal, targets, changes, desired)
         if not desired:
             return
         if action == "install":
             install_app()
-        with transaction(targets, desired):
-            if action == "uninstall":
-                for u in desired:
-                    run(*SYS, "disable", "--now", u)
-                check_units(targets)
-            for p in targets:
-                put(p, changes[p])
-            if action in ("schedule", "install"):
-                run(
-                    "systemd-analyze", "verify", *[p for p in targets if p.suffix in (".timer", ".service")]
-                )
-            if action == "install":
-                run("logrotate", "-d", "/etc/logrotate.conf")
-            run(*SYS, "daemon-reload")
-            if action != "uninstall":
-                for u, state in desired.items():
-                    set_state(u, state)
-                    if state[1] and action == "schedule":
-                        run(*SYS, "restart", u)
-                    require((enabled(u), active(u)) == state, "Trạng thái timer không đúng: " + u)
-            say("Đã cập nhật:", ", ".join(desired))
-        if action == "install" and not active("logrotate.timer"):
-            say("Lưu ý: logrotate.timer chưa chạy, kiểm tra cron hoặc timer xoay log.")
-        if action == "install" and "ipsum" in selected(t) and desired["ipsum-nft.timer"][1]:
-            if not live():
-                if CACHE.exists():
-                    job("ipsum", "restore")
-                else:
-                    run(*SYS, "start", "--no-block", "ipsum-nft.service")
-                    say("Đã yêu cầu cập nhật IPsum. Xem log để kiểm tra.")
+        apply_configuration(action, targets, changes, desired)
+        configuration_notices(action, t, desired)
 
 
 def docker_state():
@@ -830,13 +866,45 @@ def docker_state():
     return "32", "Đang chạy · " + safe(version).splitlines()[0][:40]
 
 
+def status_health(k, unit, out, errors):
+    if enabled(unit) and (not active(unit) or out not in ("success", "")):
+        errors.append(k)
+    try:
+        say(prerequisite(k))
+        if k == "ipsum":
+            require(live() and active(REST + TIMER_SUFFIX), "Thiếu blacklist hoặc timer khôi phục.")
+    except Error as e:
+        say(e)
+        errors.append(k)
+
+
+def status_legacy_cron():
+    for p in [Path("/etc/crontab"), Path("/var/spool/cron/crontabs/root"), *Path("/etc/cron.d").glob("*")]:
+        if (
+            os.access(p, os.R_OK)
+            and p.is_file()
+            and re.search(
+                r"(?m)^(?!\s*#).*(clean-docker\.sh|auto_ipsum_nft\.sh|cloudflare\.sh|ponta-maintenance run)",
+                read(p),
+            )
+        ):
+            say("Kiểm tra lịch cũ trong", p)
+
+
+def status_forward():
+    if os.geteuid() == 0 and FW.exists():
+        say("FORWARD đã lưu", read(FW))
+    if os.geteuid() == 0 and TRIAL.exists():
+        say("Đang thử FORWARD • chờ xác nhận")
+
+
 def status(t, health=False):
     errors = []
     if t in ("all", "docker"):
         say("Docker Engine •", docker_state()[1])
     for k in selected(t):
         base = JOBS[k]
-        unit = base + ".timer"
+        unit = base + TIMER_SUFFIX
         if not (UNIT / unit).exists():
             say(SCHEDULE_LABELS[k], "· chưa cấu hình")
             continue
@@ -849,32 +917,12 @@ def status(t, health=False):
             "đang chạy" if active(unit) else "nghỉ",
         )
         say(run(*SYS, "show", unit, "-p", "NextElapseUSecRealtime", "-p", "LastTriggerUSec", check=False))
-        out = run(*SYS, "show", base + ".service", "-p", "Result", "--value", check=False)
+        out = run(*SYS, "show", base + SERVICE_SUFFIX, "-p", "Result", "--value", check=False)
         say("Lần chạy gần nhất", out or "—", "·", LOG[k])
         if health:
-            if enabled(unit) and (not active(unit) or out not in ("success", "")):
-                errors.append(k)
-            try:
-                say(prerequisite(k))
-                if k == "ipsum":
-                    require(live() and active(REST + ".timer"), "Thiếu blacklist hoặc timer khôi phục.")
-            except Error as e:
-                say(e)
-                errors.append(k)
-    if os.geteuid() == 0 and FW.exists():
-        say("FORWARD đã lưu", read(FW))
-    if os.geteuid() == 0 and TRIAL.exists():
-        say("Đang thử FORWARD • chờ xác nhận")
-    for p in [Path("/etc/crontab"), Path("/var/spool/cron/crontabs/root"), *Path("/etc/cron.d").glob("*")]:
-        if (
-            os.access(p, os.R_OK)
-            and p.is_file()
-            and re.search(
-                r"(?m)^(?!\s*#).*(clean-docker\.sh|auto_ipsum_nft\.sh|cloudflare\.sh|ponta-maintenance run)",
-                read(p),
-            )
-        ):
-            say("Kiểm tra lịch cũ trong", p)
+            status_health(k, unit, out, errors)
+    status_forward()
+    status_legacy_cron()
     require(not errors, "Cần kiểm tra: " + ", ".join(errors))
 
 
@@ -1051,6 +1099,42 @@ def open_tail(rows):
     return tail, "".join(codes)
 
 
+def plan_open(marker, ordinary, change_policy, result, key, policy):
+    if marker:
+        require(not barrier(ordinary), "Phát hiện rule chặn mới trong chế độ mở. Kiểm tra FORWARD.")
+        change_policy("accept")
+    else:
+        tail, code = open_tail(ordinary)
+        change_policy("accept")
+        for r in tail:
+            result.append(f"delete rule {key} handle {int(r['handle'])}")
+        result.append(f'add rule {key} counter comment "{POLICY_TAG}{policy}:{code}"')
+
+
+def plan_recreate(marker, cfg, change_policy, key, add_entries, result):
+    # Recreate the original suffix at its prior position, even if other rules were appended.
+    handle, previous, code = marker
+    change_policy(previous)
+    where = f"insert rule {key} handle {handle}"
+    early = cfg["mode"] == "docker" and cfg.get("placement") == "before-deny"
+    if early:
+        add_entries(where)
+    for c in code:
+        result.append(f"{where} {TAIL[c]}")
+    if not early:
+        add_entries(where)
+    result.append(f"delete rule {key} handle {handle}")
+
+
+def plan_append(cfg, ordinary, key, add_entries):
+    where = f"add rule {key}"
+    if cfg["mode"] == "docker" and cfg.get("placement") == "before-deny":
+        hit = barrier(ordinary)
+        if hit:
+            where = f"insert rule {key} handle {hit[1]}"
+    add_entries(where)
+
+
 def plan(cfg, snapshot=None):
     entries = fw_rules(cfg)
     key = cfg["chain"]
@@ -1070,35 +1154,11 @@ def plan(cfg, snapshot=None):
             result.append(f'{where} {body} comment "{TAG}{name}"')
 
     if cfg["mode"] == "open" and cfg.get("policy_open"):
-        if marker:
-            require(not barrier(ordinary), "Phát hiện rule chặn mới trong chế độ mở. Kiểm tra FORWARD.")
-            change_policy("accept")
-        else:
-            tail, code = open_tail(ordinary)
-            change_policy("accept")
-            for r in tail:
-                result.append(f"delete rule {key} handle {int(r['handle'])}")
-            result.append(f'add rule {key} counter comment "{POLICY_TAG}{policy}:{code}"')
+        plan_open(marker, ordinary, change_policy, result, key, policy)
     elif marker:
-        # Recreate the original suffix at its prior position, even if other rules were appended.
-        handle, previous, code = marker
-        change_policy(previous)
-        where = f"insert rule {key} handle {handle}"
-        early = cfg["mode"] == "docker" and cfg.get("placement") == "before-deny"
-        if early:
-            add_entries(where)
-        for c in code:
-            result.append(f"{where} {TAIL[c]}")
-        if not early:
-            add_entries(where)
-        result.append(f"delete rule {key} handle {handle}")
+        plan_recreate(marker, cfg, change_policy, key, add_entries, result)
     else:
-        where = f"add rule {key}"
-        if cfg["mode"] == "docker" and cfg.get("placement") == "before-deny":
-            hit = barrier(ordinary)
-            if hit:
-                where = f"insert rule {key} handle {hit[1]}"
-        add_entries(where)
+        plan_append(cfg, ordinary, key, add_entries)
     return "".join(line + "\n" for line in result)
 
 
@@ -1141,7 +1201,7 @@ def rollback(token=None):
         pending = json.loads(read(TRIAL))
         if token is not None and pending["token"] != token:
             return
-        old = saved() or dict(mode="off", chain=pending["cfg"]["chain"])
+        old = saved() or {'mode': "off", 'chain': pending["cfg"]["chain"]}
         apply_fw(old)
         TRIAL.unlink()
         say("Đã trả FORWARD về cấu hình trước khi thử.")
@@ -1187,19 +1247,7 @@ def commit(token):
     say("Đã lưu." if on else "Đã gỡ cấu hình FORWARD của Ponta Console.")
 
 
-def trial(cfg):
-    root()
-    require(not HOST_PENDING.exists() and not NB_PENDING.exists(), "Hãy hoàn tất lần thử firewall hoặc NetBird trước.")
-    old = saved()
-    require(not old or old["chain"] == cfg["chain"], "Hãy gỡ rule cũ trước khi đổi chain.")
-    require(not TRIAL.exists(), "Đã có lần thử đang chờ.")
-    snapshot = inventory()
-    if cfg["mode"] == "docker":
-        cfg = dict(cfg, placement="before-deny")
-    if cfg["mode"] == "open":
-        cfg = dict(cfg, policy_open=True)
-    rows = snapshot[1].get(cfg["chain"], [])
-    hit = barrier(rows)
+def preview_forward_open(cfg, rows):
     if cfg["mode"] == "open":
         plain, _, marker = split_rules(rows)
         if not marker:
@@ -1207,6 +1255,12 @@ def trial(cfg):
             for rule, c in zip(tail, code, strict=True):
                 say(f"Gỡ handle {rule['handle']} • {TAIL[c]}")
         say("Lưu policy và mẫu rule gốc trong comment của một counter để có thể hoàn tác.")
+
+
+def preview_forward_trial(cfg, snapshot):
+    rows = snapshot[1].get(cfg["chain"], [])
+    hit = barrier(rows)
+    preview_forward_open(cfg, rows)
     batch = plan(cfg, snapshot)
     say("Giao dịch nftables dự kiến\n", batch or "(trống)")
     if batch:
@@ -1228,41 +1282,45 @@ def trial(cfg):
         "Cài/cập nhật lệnh ponta-console và thử 5 phút. Tự hoàn tác nếu chưa lưu.",
         "MO HET" if cfg["mode"] == "open" else "THU",
     )
-    token = secrets.token_hex(8)
-    unit = "ponta-fw-revert-" + token
-    with lock("ponta-maintenance-manager"):
-        with lock("ponta-console-fw"):
-            require(
-                not TRIAL.exists() and saved() == old and plan(cfg) == batch,
-                "Cấu hình vừa thay đổi, hãy xem lại.",
+    return batch
+
+
+def arm_forward_trial(cfg, old, batch, unit, token):
+    with lock("ponta-maintenance-manager"), lock("ponta-console-fw"):
+        require(
+            not TRIAL.exists() and saved() == old and plan(cfg) == batch,
+            "Cấu hình vừa thay đổi, hãy xem lại.",
+        )
+        install_app()
+        TRIAL.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pending = {'token': token, 'cfg': cfg, 'deadline': time.monotonic() + 300}
+        put(TRIAL, json.dumps(pending), 0o600)
+        try:
+            run(
+                "systemd-run",
+                SYSTEMD_UNIT_OPTION + unit,
+                "--on-active=300s",
+                SYSTEMD_TIMER_ACCURACY,
+                SYSTEMD_RESTART_ON_FAILURE,
+                "--property=RestartSec=10s",
+                PYTHON_BIN,
+                "-I",
+                APP,
+                "_rollback",
+                token,
             )
-            install_app()
-            TRIAL.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            pending = dict(token=token, cfg=cfg, deadline=time.monotonic() + 300)
-            put(TRIAL, json.dumps(pending), 0o600)
-            try:
-                run(
-                    "systemd-run",
-                    "--unit=" + unit,
-                    "--on-active=300s",
-                    "--timer-property=AccuracySec=1s",
-                    "--property=Restart=on-failure",
-                    "--property=RestartSec=10s",
-                    "/usr/bin/python3",
-                    "-I",
-                    APP,
-                    "_rollback",
-                    token,
-                )
-                require(active(unit + ".timer"), "Timer hoàn tác chưa hoạt động.")
-                if batch:
-                    nft(batch)
-                verify_open(cfg)
-            except BaseException:
-                # If nft was interrupted after submission, its transaction may have committed.
-                apply_fw(old or dict(mode="off", chain=cfg["chain"]))
-                TRIAL.unlink(missing_ok=True)
-                raise
+            require(active(unit + TIMER_SUFFIX), "Timer hoàn tác chưa hoạt động.")
+            if batch:
+                nft(batch)
+            verify_open(cfg)
+        except BaseException:
+            # If nft was interrupted after submission, its transaction may have committed.
+            apply_fw(old or {'mode': "off", 'chain': cfg["chain"]})
+            TRIAL.unlink(missing_ok=True)
+            raise
+
+
+def finish_forward_trial(unit, token):
     try:
         say("Đang thử • kiểm tra kết nối ở cửa sổ SSH khác bằng sudo ponta-console netcheck")
         say("Nếu bỏ qua, systemd tự hoàn tác sau 5 phút. Sau khi lưu sẽ tự áp dụng lúc khởi động.")
@@ -1275,7 +1333,25 @@ def trial(cfg):
         raise
     finally:
         if not TRIAL.exists():
-            run(*SYS, "stop", unit + ".timer", check=False)
+            run(*SYS, "stop", unit + TIMER_SUFFIX, check=False)
+
+
+def trial(cfg):
+    root()
+    require(not HOST_PENDING.exists() and not NB_PENDING.exists(), "Hãy hoàn tất lần thử firewall hoặc NetBird trước.")
+    old = saved()
+    require(not old or old["chain"] == cfg["chain"], "Hãy gỡ rule cũ trước khi đổi chain.")
+    require(not TRIAL.exists(), "Đã có lần thử đang chờ.")
+    snapshot = inventory()
+    if cfg["mode"] == "docker":
+        cfg = dict(cfg, placement="before-deny")
+    if cfg["mode"] == "open":
+        cfg = dict(cfg, policy_open=True)
+    batch = preview_forward_trial(cfg, snapshot)
+    token = secrets.token_hex(8)
+    unit = "ponta-fw-revert-" + token
+    arm_forward_trial(cfg, old, batch, unit, token)
+    finish_forward_trial(unit, token)
 
 
 # For an existing container, run host Python in its network namespace only.
@@ -1305,7 +1381,7 @@ for addr in sys.argv[1:]:
 def probe(path, *prefix):
     servers = re.findall(r"(?m)^\s*nameserver\s+([0-9.]+)\s*$", read(path))[:3]
     say(run(*prefix, "ip", "-4", "route", "show", "default", check=False) or "Không đọc được route.")
-    report = run(*prefix, "/usr/bin/python3", "-I", "-c", PROBE, *servers, timeout=18)
+    report = run(*prefix, PYTHON_BIN, "-I", "-c", PROBE, *servers, timeout=18)
     say(report)
     lines = report.splitlines()
     return (
@@ -1427,6 +1503,42 @@ def alpine_netcheck():
             say("⚠ Chưa xác nhận dọn xong", name, "•", exc)
 
 
+def check_container_network(target, host_tcp):
+    require(re.fullmatch(r"[\w][\w.-]*", target), "Tên container không hợp lệ.")
+    info = run(*DOCKER, "container", "inspect", "-f", "{{.State.Pid}} {{.ResolvConfPath}}", target)
+    pid, path = info.split(" ", 1)
+    require(pid.isdigit() and int(pid) > 0, "Container chưa chạy.")
+    say("Container •", target)
+    tcp, dns, attempted = probe(Path(path), "nsenter", "-t", pid, "-n", "--")
+    if tcp and dns:
+        say("✓ Container kết nối TCP và phân giải DNS IPv4 thành công.")
+    elif tcp and attempted:
+        say("TCP container OK, kiểm tra DNS chưa thành công. Xem resolver và UDP/53.")
+    elif tcp:
+        say("TCP container OK. Chưa thử DNS do thiếu resolver IPv4.")
+    elif host_tcp:
+        say("TCP host OK, cả hai kết nối TCP từ container đều lỗi. Kiểm tra route, FORWARD và NAT.")
+    else:
+        say("Cả host và container đều không kết nối được tới hai IP thử nghiệm.")
+
+
+def netcheck_firewall_report():
+    if re.search(r"(?m)^\s*flush\s+ruleset\b", read(Path("/etc/nftables.conf"))):
+        say("⚠ /etc/nftables.conf có flush ruleset. Reload có thể xóa NAT của Docker.")
+    say("iptables FORWARD", run("iptables", "-S", "FORWARD", check=False) or "—")
+    say("iptables NAT", run("iptables", "-t", "nat", "-S", "POSTROUTING", check=False)[:1800] or "—")
+    if shutil.which("nft"):
+        chains, rules = inventory()
+        for key, policy in chains.items():
+            say(key, "·", policy)
+            if allowed(key):
+                explain_order(rules.get(key, []))
+                say(run("nft", "-a", "list", "chain", *key.split(), check=False)[:2400])
+        for line in run("nft", "-t", "list", "ruleset", check=False).splitlines():
+            if "masquerade" in line:
+                say(line[:200])
+
+
 def netcheck(target=None):
     root()
     say("Host • IPv4 forwarding =", read(Path("/proc/sys/net/ipv4/ip_forward")).strip())
@@ -1444,40 +1556,12 @@ def netcheck(target=None):
             None,
         )
     if target:
-        require(re.fullmatch(r"[\w][\w.-]*", target), "Tên container không hợp lệ.")
-        info = run(*DOCKER, "container", "inspect", "-f", "{{.State.Pid}} {{.ResolvConfPath}}", target)
-        pid, path = info.split(" ", 1)
-        require(pid.isdigit() and int(pid) > 0, "Container chưa chạy.")
-        say("Container •", target)
-        tcp, dns, attempted = probe(Path(path), "nsenter", "-t", pid, "-n", "--")
-        if tcp and dns:
-            say("✓ Container kết nối TCP và phân giải DNS IPv4 thành công.")
-        elif tcp and attempted:
-            say("TCP container OK, kiểm tra DNS chưa thành công. Xem resolver và UDP/53.")
-        elif tcp:
-            say("TCP container OK. Chưa thử DNS do thiếu resolver IPv4.")
-        elif host_tcp:
-            say("TCP host OK, cả hai kết nối TCP từ container đều lỗi. Kiểm tra route, FORWARD và NAT.")
-        else:
-            say("Cả host và container đều không kết nối được tới hai IP thử nghiệm.")
+        check_container_network(target, host_tcp)
     elif not names:
         alpine_netcheck()
     else:
         say("Có container đang chạy nhưng không tìm thấy đích phù hợp để thử mạng bridge.")
-    if re.search(r"(?m)^\s*flush\s+ruleset\b", read(Path("/etc/nftables.conf"))):
-        say("⚠ /etc/nftables.conf có flush ruleset. Reload có thể xóa NAT của Docker.")
-    say("iptables FORWARD", run("iptables", "-S", "FORWARD", check=False) or "—")
-    say("iptables NAT", run("iptables", "-t", "nat", "-S", "POSTROUTING", check=False)[:1800] or "—")
-    if shutil.which("nft"):
-        chains, rules = inventory()
-        for key, policy in chains.items():
-            say(key, "·", policy)
-            if allowed(key):
-                explain_order(rules.get(key, []))
-                say(run("nft", "-a", "list", "chain", *key.split(), check=False)[:2400])
-        for line in run("nft", "-t", "list", "ruleset", check=False).splitlines():
-            if "masquerade" in line:
-                say(line[:200])
+    netcheck_firewall_report()
 
 
 def fw_choose(mode):
@@ -1492,7 +1576,7 @@ def fw_choose(mode):
     require(keys, "Không thấy base chain FORWARD phù hợp. Không sửa chain Docker, iptables hoặc firewalld.")
     i = choose("Chọn chain của firewall VPS", [f"{k}   ·   {chains[k]}" for k in keys])
     key = keys[i]
-    cfg = dict(mode=mode, chain=key)
+    cfg = {'mode': mode, 'chain': key}
     if mode == "docker":
         routes = json.loads(run("ip", "-j", "-4", "route", "show", "default") or "[]")
         wan = next((r["dev"] for r in routes if r.get("dev")), "")
@@ -1525,52 +1609,90 @@ def inspect_fw():
         say("Không có base chain FORWARD của ip/inet.")
 
 
+def execute_check(t):
+    failed = []
+    for k in selected(t):
+        try:
+            say("✓", k, prerequisite(k))
+        except (Error, OSError) as e:
+            say("×", k, e)
+            failed.append(k)
+    require(not failed, "Thiếu điều kiện: " + ", ".join(failed))
+
+
+def execute_run(t, mode, dry, yes):
+    require(t == "docker" or (mode == "default" and not dry), "Chế độ này chỉ dành cho Docker.")
+    if t in ("all", "docker") and not dry:
+        root()
+        msg = "Xóa container đã dừng và dữ liệu trong lớp ghi, cache, image và network không dùng."
+        if mode != "default":
+            msg += " Có thể xóa cả volume không dùng."
+        confirm(msg, "XOA" if mode == "default" else mode.upper(), yes)
+    errors = []
+    for k in selected(t):
+        try:
+            job(k, mode, dry)
+        except (Error, OSError, ValueError) as e:
+            say("×", k, e)
+            errors.append(k)
+    require(not errors, "Lỗi: " + ", ".join(errors))
+
+
+def execute_configure(action, t, cal, yes):
+    root()
+    if action == "schedule":
+        say(validate_calendar(cal))
+    info = {
+        "install": "Cài hoặc chuyển timer sang Python, giữ lịch và trạng thái cũ. Timer mới được bật.",
+        "uninstall": "Gỡ timer, service và hook bảo trì. Giữ log, cache, rule đang chạy và FORWARD.",
+        "enable": "Bật lịch tự động.",
+        "disable": "Tắt lịch tự động. Timer khôi phục IPsum vẫn chạy.",
+        "schedule": "Đổi lịch chạy.",
+    }
+    msg = info[action] + "  [" + t + "]"
+    if action in ("install", "enable", "schedule") and t in ("docker", "all"):
+        msg += "\nTimer Docker có thể chạy bù ngay và xóa container đã dừng."
+    if action == "install" and t in ("ipsum", "all"):
+        msg += "\nIPsum có thể chặn SSH mới từ IP trong blacklist."
+    confirm(msg, "GO" if action == "uninstall" else "y", yes)
+    configure(action, t, cal)
+
+
+def log_command(action, k, follow):
+    if action == "logs":
+        say(k, LOG[k])
+        if not LOG[k].exists():
+            say("Chưa có log.")
+            return None
+        args = ["tail", "-n", "40"] + (["-F"] if follow else []) + [str(LOG[k])]
+    else:
+        args = ["journalctl", "-k", "-g", "IPSUM DROP:", "-n", "80", "--no-pager"] + (
+            ["-f"] if follow else []
+        )
+    return args
+
+
+def execute_logs(action, t, follow):
+    require(not (action == "logs" and follow and t == "all"), "Chọn một tác vụ để theo dõi.")
+    for k in selected(t) if action == "logs" else ["ipsum"]:
+        args = log_command(action, k, follow)
+        if args is None:
+            continue
+        if follow:
+            sp.run(args, env=ENV, check=True)
+        else:
+            say(run(*args))
+
+
 def execute(action, t="all", mode="default", dry=False, yes=False, cal=None, follow=False):
     if action == "check":
-        failed = []
-        for k in selected(t):
-            try:
-                say("✓", k, prerequisite(k))
-            except (Error, OSError) as e:
-                say("×", k, e)
-                failed.append(k)
-        require(not failed, "Thiếu điều kiện: " + ", ".join(failed))
+        execute_check(t)
     elif action in ("status", "health"):
         status(t, action == "health")
     elif action == "run":
-        require(t == "docker" or (mode == "default" and not dry), "Chế độ này chỉ dành cho Docker.")
-        if t in ("all", "docker") and not dry:
-            root()
-            msg = "Xóa container đã dừng và dữ liệu trong lớp ghi, cache, image và network không dùng."
-            if mode != "default":
-                msg += " Có thể xóa cả volume không dùng."
-            confirm(msg, "XOA" if mode == "default" else mode.upper(), yes)
-        errors = []
-        for k in selected(t):
-            try:
-                job(k, mode, dry)
-            except (Error, OSError, ValueError) as e:
-                say("×", k, e)
-                errors.append(k)
-        require(not errors, "Lỗi: " + ", ".join(errors))
+        execute_run(t, mode, dry, yes)
     elif action in ("install", "schedule", "enable", "disable", "uninstall"):
-        root()
-        if action == "schedule":
-            say(validate_calendar(cal))
-        info = {
-            "install": "Cài hoặc chuyển timer sang Python, giữ lịch và trạng thái cũ. Timer mới được bật.",
-            "uninstall": "Gỡ timer, service và hook bảo trì. Giữ log, cache, rule đang chạy và FORWARD.",
-            "enable": "Bật lịch tự động.",
-            "disable": "Tắt lịch tự động. Timer khôi phục IPsum vẫn chạy.",
-            "schedule": "Đổi lịch chạy.",
-        }
-        msg = info[action] + "  [" + t + "]"
-        if action in ("install", "enable", "schedule") and t in ("docker", "all"):
-            msg += "\nTimer Docker có thể chạy bù ngay và xóa container đã dừng."
-        if action == "install" and t in ("ipsum", "all"):
-            msg += "\nIPsum có thể chặn SSH mới từ IP trong blacklist."
-        confirm(msg, "GO" if action == "uninstall" else "y", yes)
-        configure(action, t, cal)
+        execute_configure(action, t, cal, yes)
     elif action == "upgrade":
         root()
         confirm("Cài / cập nhật lệnh ponta-console. Giữ nguyên timer.", yes=yes)
@@ -1589,22 +1711,7 @@ def execute(action, t="all", mode="default", dry=False, yes=False, cal=None, fol
     elif action == "restore":
         job("ipsum", "restore")
     elif action in ("logs", "blocked"):
-        require(not (action == "logs" and follow and t == "all"), "Chọn một tác vụ để theo dõi.")
-        for k in selected(t) if action == "logs" else ["ipsum"]:
-            if action == "logs":
-                say(k, LOG[k])
-                if not LOG[k].exists():
-                    say("Chưa có log.")
-                    continue
-                args = ["tail", "-n", "40"] + (["-F"] if follow else []) + [str(LOG[k])]
-            else:
-                args = ["journalctl", "-k", "-g", "IPSUM DROP:", "-n", "80", "--no-pager"] + (
-                    ["-f"] if follow else []
-                )
-            if follow:
-                sp.run(args, env=ENV, check=True)
-            else:
-                say(run(*args))
+        execute_logs(action, t, follow)
 
 
 # UI uses the alternate screen. Redraw only inside a real terminal.
@@ -1639,7 +1746,7 @@ def screen(title):
     gap = w - len(head + version) - 1
     name = trim(socket.gethostname(), gap) if gap >= 5 else ""
     print(paint(head, "30;106;1") + paint(version, "1;97") + paint(name.rjust(max(0, gap)), "36"))
-    if title == "Tổng quan":
+    if title == OVERVIEW_TITLE:
         now = dt.datetime.now().astimezone()
         offset = now.strftime("%z")
         clock = now.strftime("%d/%m  %H:%M") + "  UTC" + offset[:3] + ":" + offset[3:]
@@ -1700,6 +1807,38 @@ def recent_start(t):
     return 0
 
 
+def read_missing_timer_times(missing, result):
+    raw = run(
+        *SYS,
+        "show",
+        "--timestamp=unix",
+        "--all",
+        "-p",
+        "Id",
+        "-p",
+        "LastTriggerUSec",
+        "-p",
+        "NextElapseUSecRealtime",
+        "-p",
+        "NextElapseUSecMonotonic",
+        *missing,
+        check=False,
+        timeout=5,
+    )
+    for block in re.split(r"\n\s*\n", raw):
+        props = {key: value for key, value in (line.split("=", 1) for line in block.splitlines() if "=" in line)}
+        unit = props.get("Id")
+        if unit not in missing:
+            continue
+        nxt = epoch(props.get("NextElapseUSecRealtime"))
+        mono = props.get("NextElapseUSecMonotonic", "")
+        if mono.isdigit() and 0 < int(mono) < 2**63:
+            wall = int(time.time() + int(mono) / 1e6 - time.monotonic())
+            if wall > 0:
+                nxt = min(wall, nxt) if nxt else wall
+        result[unit] = (epoch(props.get("LastTriggerUSec")), nxt)
+
+
 def timer_times(units):
     if not units:
         return {}
@@ -1716,46 +1855,18 @@ def timer_times(units):
     # Older systemd may lack JSON output. Ask for Unix timestamps to avoid localized dates.
     missing = [u for u in units if u not in result]
     if missing:
-        raw = run(
-            *SYS,
-            "show",
-            "--timestamp=unix",
-            "--all",
-            "-p",
-            "Id",
-            "-p",
-            "LastTriggerUSec",
-            "-p",
-            "NextElapseUSecRealtime",
-            "-p",
-            "NextElapseUSecMonotonic",
-            *missing,
-            check=False,
-            timeout=5,
-        )
-        for block in re.split(r"\n\s*\n", raw):
-            props = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
-            unit = props.get("Id")
-            if unit not in missing:
-                continue
-            nxt = epoch(props.get("NextElapseUSecRealtime"))
-            mono = props.get("NextElapseUSecMonotonic", "")
-            if mono.isdigit() and 0 < int(mono) < 2**63:
-                wall = int(time.time() + int(mono) / 1e6 - time.monotonic())
-                if wall > 0:
-                    nxt = min(wall, nxt) if nxt else wall
-            result[unit] = (epoch(props.get("LastTriggerUSec")), nxt)
+        read_missing_timer_times(missing, result)
     return result
 
 
 def schedule_rows():
     jobs = [(k, base, SCHEDULE_LABELS[k]) for k, base in JOBS.items()]
-    if (UNIT / (REST + ".timer")).exists():
+    if (UNIT / (REST + TIMER_SUFFIX)).exists():
         jobs.append(("restore", REST, "Khôi phục IPsum"))
-    units = [base + ".timer" for _, base, _ in jobs if (UNIT / (base + ".timer")).exists()]
+    units = [base + TIMER_SUFFIX for _, base, _ in jobs if (UNIT / (base + TIMER_SUFFIX)).exists()]
     times = timer_times(units)
     for k, base, label in jobs:
-        unit = base + ".timer"
+        unit = base + TIMER_SUFFIX
         last, nxt = times.get(unit, (0, 0))
         if k != "restore":
             last = max(last, recent_start(k))
@@ -1776,7 +1887,10 @@ def schedule_rows():
 
 def schedule_table():
     w = width()
-    fmt = "%d/%m/%Y %H:%M:%S" if w >= 78 else "%d/%m %H:%M:%S" if w >= 67 else "%d/%m %H:%M"
+    if w >= 78:
+        fmt = "%d/%m/%Y %H:%M:%S"
+    else:
+        fmt = "%d/%m %H:%M:%S" if w >= 67 else "%d/%m %H:%M"
     span = len(dt.datetime.now().strftime(fmt)) + 2
 
     def stamp(ts):
@@ -1812,7 +1926,10 @@ def resources():
     def meter(label, used, total):
         if total > 0:
             percent = round(100 * used / total)
-            parts.append((label, str(percent) + "%", "31" if percent >= 90 else "33" if percent >= 80 else "32"))
+            color = "33" if percent >= 80 else "32"
+            if percent >= 90:
+                color = "31"
+            parts.append((label, str(percent) + "%", color))
 
     try:
         mem = dict(re.findall(r"^(MemTotal|MemAvailable):\s+(\d+)", read(Path("/proc/meminfo")), re.M))
@@ -1837,10 +1954,34 @@ def fw_line():
         current = saved() or {}
         return "36", {
             "open": "Mở FORWARD" if current.get("policy_open") else "ACCEPT cuối chain (bản cũ)",
-            "docker": "Docker → WAN", "off": "Chưa quản lý", None: "Chưa quản lý",
+            "docker": "Docker → WAN", "off": UNMANAGED_LABEL, None: UNMANAGED_LABEL,
         }[current.get("mode")]
     except (ValueError, KeyError, OSError, AttributeError):
         return "33", "Kiểm tra lại cấu hình"
+
+
+def dashboard_firewall(row):
+    if os.geteuid() == 0:
+        if HOST_PENDING.exists():
+            row("Firewall", "1;33", "Đang thử firewall · 3 → 7 để hoàn tác")
+        else:
+            try:
+                cfg = host_saved()
+                row("Firewall", "36", scope_summary(cfg))
+            except (ValueError, OSError, Error):
+                row("Firewall", "33", "Kiểm tra cấu hình firewall")
+
+
+def dashboard_netbird(row):
+    if os.geteuid() == 0 and NB_PENDING.exists():
+        row("NetBird", "1;33", "Chờ xác nhận · mục 4 → 7 để hoàn tác")
+    elif shutil.which("netbird", path=ENV["PATH"]):
+        try:
+            info, peers = nb_status()
+            row("NetBird", "32" if info.get("Management", "").startswith("Connected") else "33",
+                nb_summary(info, peers))
+        except Error:
+            row("NetBird", "33", "Chưa đọc được trạng thái · mục 4")
 
 
 def dashboard():
@@ -1858,24 +1999,8 @@ def dashboard():
     if value in ("Mở FORWARD", "Docker → WAN", "ACCEPT cuối chain (bản cũ)"):
         value += " · cấu hình đã lưu"
     row("FORWARD", color, value)
-    if os.geteuid() == 0:
-        if HOST_PENDING.exists():
-            row("Firewall", "1;33", "Đang thử firewall · 3 → 7 để hoàn tác")
-        else:
-            try:
-                cfg = host_saved()
-                row("Firewall", "36", scope_summary(cfg))
-            except (ValueError, OSError, Error):
-                row("Firewall", "33", "Kiểm tra cấu hình firewall")
-    if os.geteuid() == 0 and NB_PENDING.exists():
-        row("NetBird", "1;33", "Chờ xác nhận · mục 4 → 7 để hoàn tác")
-    elif shutil.which("netbird", path=ENV["PATH"]):
-        try:
-            info, peers = nb_status()
-            row("NetBird", "32" if info.get("Management", "").startswith("Connected") else "33",
-                nb_summary(info, peers))
-        except Error:
-            row("NetBird", "33", "Chưa đọc được trạng thái · mục 4")
+    dashboard_firewall(row)
+    dashboard_netbird(row)
     if w >= 59:
         rule()
     schedule_table()
@@ -1899,43 +2024,69 @@ def home_items(items):
     else:
         for i in range(len(items)):
             print(entry(i))
+    home_controls(w)
+
+
+def home_controls(w):
     if w >= 44:
         print(paint("  R  Làm mới     T  Chọn container     0  Thoát", "33") if w >= 48 else
               paint("  R  Làm mới    T  Container    0  Thoát", "33"))
     else:
         print(paint("  R Mới   T Docker   0 Thoát" if w >= 29 else "  R Mới   0 Thoát", "33"))
 
+def menu_pages(items, hints, page, home):
+    pages = [[]]
+    if home:
+        home_items(items)
+        return pages, page
+    limit = max(3, shutil.get_terminal_size().lines - 9 - len(hints))
+    for n, label in enumerate(items, 1):
+        lines = textwrap.wrap(safe(label), width=width() - 6) or [""]
+        if pages[-1] and len(pages[-1]) + len(lines) > limit:
+            pages.append([])
+        pages[-1].append(paint(f"  {n:>2}  ", "1;96") + lines[0])
+        pages[-1].extend("      " + line for line in lines[1:])
+    page = min(page, len(pages) - 1)
+    print("\n".join(pages[page]))
+    if len(pages) > 1:
+        print(paint(f"  {page+1}/{len(pages)}   N tiếp   P trước", "36"))
+    print(paint("   0  Quay lại", "1;33"))
+    return pages, page
+
+
+def render_menu(title, items, info, home, page, err):
+    screen(title)
+    if home:
+        dashboard()
+    hints = [part for line in info.splitlines() for part in textwrap.wrap(safe(line), width() - 3)]
+    for part in hints:
+        print("  " + paint(part, "37"))
+    if hints:
+        rule()
+    pages, page = menu_pages(items, hints, page, home)
+    if err:
+        print(paint("  " + err, "1;31"))
+    return pages, page
+
+
+def menu_selection(ans, items, home):
+    if home and ans == "t":
+        screen("Chọn container")
+        return -1
+    if ans in ("0", "q", "b", "exit"):
+        raise Back()
+    if ans in [str(i) for i in range(1, len(items) + 1)]:
+        idx = int(ans) - 1
+        screen(items[idx])
+        return idx
+    return None
+
 
 def choose(title, items, info="", home=False):
     err = ""
     page = 0
     while True:
-        screen(title)
-        if home:
-            dashboard()
-        hints = [part for line in info.splitlines() for part in textwrap.wrap(safe(line), width() - 3)]
-        for part in hints:
-            print("  " + paint(part, "37"))
-        if hints:
-            rule()
-        pages = [[]]
-        if home:
-            home_items(items)
-        else:
-            limit = max(3, shutil.get_terminal_size().lines - 9 - len(hints))
-            for n, label in enumerate(items, 1):
-                lines = textwrap.wrap(safe(label), width=width() - 6) or [""]
-                if pages[-1] and len(pages[-1]) + len(lines) > limit:
-                    pages.append([])
-                pages[-1].append(paint(f"  {n:>2}  ", "1;96") + lines[0])
-                pages[-1].extend("      " + line for line in lines[1:])
-            page = min(page, len(pages) - 1)
-            print("\n".join(pages[page]))
-            if len(pages) > 1:
-                print(paint(f"  {page+1}/{len(pages)}   N tiếp   P trước", "36"))
-            print(paint("   0  Quay lại", "1;33"))
-        if err:
-            print(paint("  " + err, "1;31"))
+        pages, page = render_menu(title, items, info, home, page, err)
         ans = input(paint("  Chọn › ", "1;32")).strip().lower()
         if len(pages) > 1 and ans in ("n", "p"):
             page = min(len(pages) - 1, max(0, page + (1 if ans == "n" else -1)))
@@ -1944,16 +2095,39 @@ def choose(title, items, info="", home=False):
         if home and ans == "r":
             err = ""
             continue
-        if home and ans == "t":
-            screen("Chọn container")
-            return -1
-        if ans in ("0", "q", "b", "exit"):
-            raise Back()
-        if ans in [str(i) for i in range(1, len(items) + 1)]:
-            idx = int(ans) - 1
-            screen(items[idx])
+        idx = menu_selection(ans, items, home)
+        if idx is not None:
             return idx
         err = "Chọn số từ 0 đến " + str(len(items)) + "."
+
+
+def display_pages(title, output, preview, pause):
+    lines = []
+    w, h = shutil.get_terminal_size()
+    for line in output.getvalue().splitlines():
+        lines.extend(
+            textwrap.wrap(line, width=max(20, w - 3), replace_whitespace=True, expand_tabs=True) or [""]
+        )
+    size = max(4, h - 8)
+    pages = max(1, (len(lines) + size - 1) // size)
+    index = 0
+    while True:
+        screen(f"{title}    {index + 1}/{pages}")
+        print("\n".join(lines[index * size : (index + 1) * size]))
+        if pages == 1:
+            if pause:
+                input(paint("\n  Enter để xem quy tắc dự kiến › "))
+            break
+        a = input(paint("\n  n tiếp   p trước   Enter đóng › ")).strip().lower()
+        if a == "n":
+            index = min(index + 1, pages - 1)
+        elif a == "p":
+            index = max(0, index - 1)
+        else:
+            if preview:
+                screen(title)
+            break
+    return pages
 
 
 def show_pages(title, func, *args, preview=False, pause=False):
@@ -1965,31 +2139,7 @@ def show_pages(title, func, *args, preview=False, pause=False):
         with contextlib.redirect_stdout(output):
             func(*args)
     finally:
-        lines = []
-        w, h = shutil.get_terminal_size()
-        for line in output.getvalue().splitlines():
-            lines.extend(
-                textwrap.wrap(line, width=max(20, w - 3), replace_whitespace=True, expand_tabs=True) or [""]
-            )
-        size = max(4, h - 8)
-        pages = max(1, (len(lines) + size - 1) // size)
-        index = 0
-        while True:
-            screen(f"{title}    {index + 1}/{pages}")
-            print("\n".join(lines[index * size : (index + 1) * size]))
-            if pages == 1:
-                if pause:
-                    input(paint("\n  Enter để xem quy tắc dự kiến › "))
-                break
-            a = input(paint("\n  n tiếp   p trước   Enter đóng › ")).strip().lower()
-            if a == "n":
-                index = min(index + 1, pages - 1)
-            elif a == "p":
-                index = max(0, index - 1)
-            else:
-                if preview:
-                    screen(title)
-                break
+        pages = display_pages(title, output, preview, pause)
     if pages > 1 and not preview and MENU_ACTIVE:
         raise Back()
 
@@ -2031,6 +2181,33 @@ def nb_text(raw):
     return re.sub(r"\x1b\[[0-9;]*m", "", raw).replace("\r", "")
 
 
+def nb_peer_field(peer, clean):
+    transfer = "Transfer status (received/sent)"
+    if clean.startswith(transfer):
+        peer[transfer] = clean[len(transfer):].lstrip(": ")
+    else:
+        key, sep, value = clean.partition(":")
+        if sep:
+            peer[key.strip()] = value.strip()
+
+
+def nb_section_field(info, clean):
+    key, sep, value = clean.partition(":")
+    section = key.strip()
+    if sep and value.strip():
+        info[section] = value.strip()
+    return section
+
+
+def nb_parse_peer(peers, peer, line, clean):
+    if re.fullmatch(r"[ \t]+[^\s:]+:\s*", line):
+        peer = {"Name": clean[:-1]}
+        peers.append(peer)
+    elif peer is not None:
+        nb_peer_field(peer, clean)
+    return peer
+
+
 def nb_fields(raw):
     """Parse netbird status -d without confusing local fields, peer fields and events."""
     info, peers, section, peer = {}, [], "", None
@@ -2039,22 +2216,9 @@ def nb_fields(raw):
             continue
         clean = safe(line.strip())
         if not line[0].isspace():
-            key, sep, value = clean.partition(":")
-            section = key.strip()
-            if sep and value.strip():
-                info[section] = value.strip()
+            section = nb_section_field(info, clean)
         elif section == "Peers detail":
-            if re.fullmatch(r"[ \t]+[^\s:]+:\s*", line):
-                peer = {"Name": clean[:-1]}
-                peers.append(peer)
-            elif peer is not None:
-                transfer = "Transfer status (received/sent)"
-                if clean.startswith(transfer):
-                    peer[transfer] = clean[len(transfer):].lstrip(": ")
-                else:
-                    key, sep, value = clean.partition(":")
-                    if sep:
-                        peer[key.strip()] = value.strip()
+            peer = nb_parse_peer(peers, peer, line, clean)
         elif section == "Relays" and clean.startswith("[stun:"):
             info.setdefault("STUN", []).append(clean)
     return info, peers
@@ -2097,17 +2261,21 @@ def nb_report():
     if not peers:
         say("Chưa có thông tin peer.")
     for peer in sorted(peers, key=lambda p: not nb_is_exit(p)):
-        link = nb_link(peer)
-        latency = peer.get("Latency", "")
-        say("\n" + ("● EXIT  " if nb_is_exit(peer) else "• ") + peer["Name"])
-        say("  ", peer.get("NetBird IP", "—"), " · ", link,
-            "" if latency in ("", "0s", "-") else " · " + latency)
-        if nb_is_exit(peer):
-            say("   Route", peer["Networks"])
-        if link == "Relay":
-            say("   Relay", peer.get("Relay server address") or "—")
-        if link in ("P2P", "Relay"):
-            say("   Nhận / gửi", peer.get("Transfer status (received/sent)", "—"))
+        nb_peer_report(peer)
+
+
+def nb_peer_report(peer):
+    link = nb_link(peer)
+    latency = peer.get("Latency", "")
+    say("\n" + ("● EXIT  " if nb_is_exit(peer) else "• ") + peer["Name"])
+    say("  ", peer.get("NetBird IP", "—"), " · ", link,
+        "" if latency in ("", "0s", "-") else " · " + latency)
+    if nb_is_exit(peer):
+        say("   Route", peer["Networks"])
+    if link == "Relay":
+        say("   Relay", peer.get("Relay server address") or "—")
+    if link in ("P2P", "Relay"):
+        say("   Nhận / gửi", peer.get("Transfer status (received/sent)", "—"))
 
 
 def nb_id(value):
@@ -2196,7 +2364,7 @@ def nb_unit(token):
 def nb_clear(token):
     unit = nb_unit(token)
     NB_PENDING.unlink(missing_ok=True)
-    run(*SYS, "stop", unit + ".timer", timeout=6, check=False)
+    run(*SYS, "stop", unit + TIMER_SUFFIX, timeout=6, check=False)
     (NB_DIR / (unit + ".py")).unlink(missing_ok=True)
 
 
@@ -2232,13 +2400,43 @@ def nb_arm(state):
     try:
         put(script, Path(__file__).resolve().read_bytes(), 0o600)
         put(NB_PENDING, json.dumps(state), 0o600)
-        run("systemd-run", "--unit=" + unit, "--on-active=120s", "--timer-property=AccuracySec=1s",
-            "--property=Restart=on-failure", "--property=RestartSec=15s",
+        run("systemd-run", SYSTEMD_UNIT_OPTION + unit, "--on-active=120s", SYSTEMD_TIMER_ACCURACY,
+            SYSTEMD_RESTART_ON_FAILURE, "--property=RestartSec=15s",
             "--property=StartLimitIntervalSec=180s", "--property=StartLimitBurst=3",
-            "/usr/bin/python3", "-I", script, "_nb-revert", token, timeout=12)
-        require(active(unit + ".timer"), "Chưa bật được tự hoàn tác NetBird.")
+            PYTHON_BIN, "-I", script, "_nb-revert", token, timeout=12)
+        require(active(unit + TIMER_SUFFIX), "Chưa bật được tự hoàn tác NetBird.")
     except BaseException:
         nb_clear(token)
+        raise
+
+
+def nb_trial_check(rows, down):
+    require(not NB_PENDING.exists(), "Có lần thử NetBird chưa xong. Hãy hoàn tác trước.")
+    if down:
+        require(nb_status()[0].get("Management", "").startswith("Connected"),
+                "NetBird chưa kết nối tới Management.")
+    else:
+        require(nb_networks() == rows, "Danh sách mạng đã thay đổi. Vui lòng chọn lại.")
+
+
+def nb_trial_apply(rows, target, state, down):
+    if down:
+        nb("down", timeout=20)
+        say("Đã gửi lệnh ngắt NetBird.")
+    else:
+        after = nb_set(target, state["scope"])
+        require(nb_selected(after) == set(target) and nb_selected(after, False) == nb_selected(rows, False),
+                "Danh sách mạng khác dự kiến.")
+        say("Đã xác nhận lựa chọn route. Hãy kiểm tra đường truyền ở phiên khác trước khi lưu.")
+        with contextlib.suppress(Error):
+            say(nb_summary(*nb_status()))
+
+
+def nb_trial_revert(token):
+    try:
+        nb_revert(token)
+    except (Error, OSError, ValueError) as exc:
+        say("Chưa hoàn tác được. Kiểm tra netbird status và mục 4 → 7 ngay.", exc)
         raise
 
 
@@ -2248,7 +2446,7 @@ def nb_trial(rows=None, target=()):
         raise Error("Hãy hoàn tất lần thử firewall trước khi thay đổi đường truyền.")
     down = rows is None
     token = secrets.token_hex(8)
-    state = dict(token=token, action="down" if down else "exit")
+    state = {'token': token, 'action': "down" if down else "exit"}
     if down:
         say("Ngắt NetBird trên máy này. Phiên SSH qua NetBird có thể mất kết nối.")
     else:
@@ -2264,25 +2462,11 @@ def nb_trial(rows=None, target=()):
     armed = False
     try:
         with lock(NB_LOCK):
-            require(not NB_PENDING.exists(), "Có lần thử NetBird chưa xong. Hãy hoàn tác trước.")
-            if down:
-                require(nb_status()[0].get("Management", "").startswith("Connected"),
-                        "NetBird chưa kết nối tới Management.")
-            else:
-                require(nb_networks() == rows, "Danh sách mạng đã thay đổi. Vui lòng chọn lại.")
+            nb_trial_check(rows, down)
             deadline = time.monotonic() + 120
             nb_arm(state)
             armed = True
-            if down:
-                nb("down", timeout=20)
-                say("Đã gửi lệnh ngắt NetBird.")
-            else:
-                after = nb_set(target, state["scope"])
-                require(nb_selected(after) == set(target) and nb_selected(after, False) == nb_selected(rows, False),
-                        "Danh sách mạng khác dự kiến.")
-                say("Đã xác nhận lựa chọn route. Hãy kiểm tra đường truyền ở phiên khác trước khi lưu.")
-                with contextlib.suppress(Error):
-                    say(nb_summary(*nb_status()))
+            nb_trial_apply(rows, target, state, down)
         seconds = max(0, int(deadline - time.monotonic()))
         if input(f"Còn {seconds}s · nhập LUU để giữ, Enter để hoàn tác ngay › ").strip() == "LUU":
             with lock(NB_LOCK):
@@ -2293,11 +2477,7 @@ def nb_trial(rows=None, target=()):
                 say("Đã giữ lựa chọn NetBird.")
     finally:
         if armed:
-            try:
-                nb_revert(token)
-            except (Error, OSError, ValueError) as exc:
-                say("Chưa hoàn tác được. Kiểm tra netbird status và mục 4 → 7 ngay.", exc)
-                raise
+            nb_trial_revert(token)
 
 
 def nb_choose():
@@ -2328,7 +2508,7 @@ def nb_add_repo():
     with tempfile.TemporaryDirectory() as tmp:
         key = Path(tmp) / "public.key"
         ring = Path(tmp) / "netbird.gpg"
-        run("curl", "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+        run("curl", "-q", "-fsSL", "--proto", HTTPS_ONLY, "--proto-redir", HTTPS_ONLY,
             "--retry", "2", "--connect-timeout", "10", "--max-time", "40",
             "--max-filesize", "1048576", "-o", key, NB_URL + "/public.key", timeout=140)
         require(0 < key.stat().st_size <= 1048576, "Khóa ký NetBird sai kích thước.")
@@ -2461,7 +2641,7 @@ HOST_CHAIN = "ponta_input_v1"
 
 def host_ports(raw):
     values = [part.strip() for part in raw.split(",")]
-    require(1 <= len(values) <= 128 and all(re.fullmatch("[0-9]{1,5}", v)
+    require(1 <= len(values) <= 128 and all(re.fullmatch(r"\d{1,5}", v, flags=re.ASCII)
             and 1 <= int(v) <= 65535 for v in values), "Nhập 1–128 cổng từ 1 đến 65535, cách nhau bằng dấu phẩy.")
     return sorted(set(map(int, values)))
 
@@ -2483,7 +2663,7 @@ def validate_ports(cfg):
             and cfg["policy"] in ("accept", "drop") and isinstance(cfg["ports"], dict),
             "Cấu hình cổng không hợp lệ.")
     for key, value in cfg["ports"].items():
-        require(isinstance(key, str) and re.fullmatch(r"(tcp|udp)/[1-9][0-9]{0,4}", key)
+        require(isinstance(key, str) and re.fullmatch(r"(tcp|udp)/[1-9]\d{0,4}", key, flags=re.ASCII)
                 and int(key.split("/")[1]) <= 65535, "Cổng không hợp lệ.")
         if value not in ("accept", "drop"):
             require(isinstance(value, list) and all(isinstance(x, str) for x in value)
@@ -2589,7 +2769,7 @@ def sections(cfg):
 
 def scope_summary(cfg):
     def label(part):
-        return part["policy"].upper() + f' ({len(part["ports"])})' if part else "Chưa quản lý"
+        return part["policy"].upper() + f' ({len(part["ports"])})' if part else UNMANAGED_LABEL
     vps, docker = sections(cfg)
     return "VPS " + label(vps) + " · Docker " + label(docker) + (" + proxy" if proxy_group(cfg) else "")
 
@@ -2600,7 +2780,7 @@ def iface_names(raw, bridge=False):
     for name in names:
         if bridge and name == "br-*":
             continue
-        require(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", name)
+        require(re.fullmatch(r"\w[\w.-]{0,14}", name, flags=re.ASCII)
                 and name != "lo", "Tên giao diện không hợp lệ.")
         if not bridge:
             require(not name.startswith(("docker", "br-", "wt", "wg", "tun", "tailscale")),
@@ -2655,8 +2835,8 @@ def host_validate(cfg):
 
 def docker_gate_lines(table, docker):
     gate, ports = table + " " + DOCKER_GATE, table + " " + DOCKER_PORTS
-    lines = ["add chain " + gate + " { type filter hook forward priority -5; policy accept; }",
-             "add chain " + ports]
+    lines = [NFT_ADD_CHAIN + gate + " { type filter hook forward priority -5; policy accept; }",
+             NFT_ADD_CHAIN + ports]
     # FORWARD sees the translated destination, so match the original tuple.
     for wan in docker["wan"]:
         for bridge in docker["bridges"]:
@@ -2670,6 +2850,12 @@ def docker_gate_lines(table, docker):
     return lines
 
 
+def port_source_rules(sources, match, allow):
+    for src in sources:
+        family = "ip6" if ":" in src else "ip"
+        yield f"{family} saddr {src} " + match + allow
+
+
 def port_rules(cfg, published=False):
     for key, value in sorted(cfg["ports"].items()):
         proto, port = key.split("/")
@@ -2677,9 +2863,7 @@ def port_rules(cfg, published=False):
                  else f"{proto} dport {port}") + " counter "
         allow = "return" if published else "accept"
         if isinstance(value, list):
-            for src in value:
-                family = "ip6" if ":" in src else "ip"
-                yield f"{family} saddr {src} " + match + allow
+            yield from port_source_rules(value, match, allow)
             value = "drop"
         yield match + (allow if value == "accept" else "drop")
 
@@ -2706,6 +2890,30 @@ def published_report():
     say("Các dịch vụ dùng mạng host được liệt kê cùng socket VPS ở mục 3 → 1.")
 
 
+def docker_scope_preview(after):
+    say("WAN", ",".join(after["wan"]), "→ bridge", ",".join(after["bridges"]))
+    if after["policy"] == "drop":
+        say("Chặn kết nối mới tới mọi cổng Docker trong phạm vi trên, trừ các ngoại lệ.")
+    else:
+        say("ACCEPT · cổng publish không có quy tắc chặn có thể truy cập từ Internet.")
+    if after.get("proxy_group"):
+        say("IPv4 + IPv6 · DNAT và socket thuộc docker.service trên WAN, kể cả proxy.")
+        say("INPUT VPS vẫn áp dụng. Nếu VPS DROP, mở cổng ở cả hai phạm vi.")
+        say("Hook systemd có thể ngăn Docker khởi động nếu nạp quy tắc thất bại.")
+    else:
+        say("Chỉ DNAT. Cổng qua docker-proxy có thể vẫn công khai. Bật ở 3 → 11.")
+    say("Không bao gồm host, rootless, Swarm hoặc định tuyến trực tiếp.")
+
+
+def scope_port_changes(before, after):
+    prev = before["ports"] if before else {}
+    for key in sorted(set(prev) | set(after["ports"])):
+        value = after["ports"].get(key)
+        if value != prev.get(key):
+            say(key, "·", "Chỉ " + ", ".join(value) if isinstance(value, list)
+                else value or "Theo mặc định")
+
+
 def scope_preview(old, cfg):
     for title, before, after in zip(("VPS", "Docker"), sections(old), sections(cfg)):
         if before == after:
@@ -2715,26 +2923,10 @@ def scope_preview(old, cfg):
             continue
         say(title, "· Mặc định", after["policy"].upper())
         if title == "Docker":
-            say("WAN", ",".join(after["wan"]), "→ bridge", ",".join(after["bridges"]))
-            if after["policy"] == "drop":
-                say("Chặn kết nối mới tới mọi cổng Docker trong phạm vi trên, trừ các ngoại lệ.")
-            else:
-                say("ACCEPT · cổng publish không có quy tắc chặn có thể truy cập từ Internet.")
-            if after.get("proxy_group"):
-                say("IPv4 + IPv6 · DNAT và socket thuộc docker.service trên WAN, kể cả proxy.")
-                say("INPUT VPS vẫn áp dụng. Nếu VPS DROP, mở cổng ở cả hai phạm vi.")
-                say("Hook systemd có thể ngăn Docker khởi động nếu nạp quy tắc thất bại.")
-            else:
-                say("Chỉ DNAT. Cổng qua docker-proxy có thể vẫn công khai. Bật ở 3 → 11.")
-            say("Không bao gồm host, rootless, Swarm hoặc định tuyến trực tiếp.")
+            docker_scope_preview(after)
         if title == "VPS" and after["policy"] == "drop":
             say("Kiểm tra cổng SSH, HTTP(S) và UDP của NetBird trước khi lưu.")
-        prev = before["ports"] if before else {}
-        for key in sorted(set(prev) | set(after["ports"])):
-            value = after["ports"].get(key)
-            if value != prev.get(key):
-                say(key, "·", "Chỉ " + ", ".join(value) if isinstance(value, list)
-                    else value or "Theo mặc định")
+        scope_port_changes(before, after)
     say("Các firewall khác vẫn có thể chặn. Mở cổng ở đây không tạo ánh xạ Docker.")
 
 
@@ -2783,7 +2975,7 @@ def host_batch(cfg, present, *, defer_proxy=False):
         lines.append("add table " + table)
         if vps:
             chain = table + " " + HOST_CHAIN
-            lines.append("add chain " + chain + " { type filter hook input priority 5; policy "
+            lines.append(NFT_ADD_CHAIN + chain + " { type filter hook input priority 5; policy "
                          + vps["policy"] + "; }")
             lines.extend("add rule " + chain + " " + rule for rule in host_rules(vps))
         if docker:
@@ -2804,6 +2996,19 @@ def host_apply(cfg, *, boot=False):
         nft(batch)
 
 
+def ssh_listener_ports():
+    ports = set()
+    for line in run("ss", "-H", "-lntp").splitlines():
+        fields = line.split()
+        if len(fields) >= 5 and ('"sshd"' in line or '"sshd-session"' in line):
+            ports.add(int(fields[3].rsplit(":", 1)[1]))
+    if not ports:
+        raw = run("sshd", "-T", check=False, timeout=8)
+        ports.update(int(v) for v in re.findall(r"(?m)^port (\d+)$", raw, flags=re.ASCII))
+    require(ports, "Không xác định được cổng SSH. Chạy từ SSH với biến SSH_CONNECTION được giữ lại.")
+    return ports
+
+
 def host_ssh_guard(cfg):
     if cfg is None:
         return
@@ -2815,14 +3020,7 @@ def host_ssh_guard(cfg):
         client = ipaddress.ip_address(remote[0].split("%")[0])
         ports.add(int(remote[3]))
     else:
-        for line in run("ss", "-H", "-lntp").splitlines():
-            fields = line.split()
-            if len(fields) >= 5 and ('"sshd"' in line or '"sshd-session"' in line):
-                ports.add(int(fields[3].rsplit(":", 1)[1]))
-        if not ports:
-            raw = run("sshd", "-T", check=False, timeout=8)
-            ports.update(int(v) for v in re.findall(r"(?m)^port ([0-9]+)$", raw))
-        require(ports, "Không xác định được cổng SSH. Chạy từ SSH với biến SSH_CONNECTION được giữ lại.")
+        ports = ssh_listener_ports()
     for port in ports:
         access = cfg["ports"].get(f"tcp/{port}", cfg["policy"])
         require(access == "accept" or (isinstance(access, list) and client is not None
@@ -2852,22 +3050,16 @@ def host_rollback(token=None):
         say("Đã hoàn tác firewall VPS/Docker.")
 
 
-def host_commit(token):
-    with lock(HOST_LOCK, True):
-        require(HOST_PENDING.exists(), "Lần thử đã kết thúc.")
-        state = json.loads(read(HOST_PENDING))
-        require(state["token"] == token and time.monotonic() < state["deadline"]
-                and host_saved() == state["old"], "Lần thử hết hạn hoặc cấu hình đã đổi.")
-        cfg = state["new"]
-        paths = [HOST_CFG, HOST_UNIT, HOST_HOOK]
-        proxy = proxy_group(cfg)
-        if proxy:
-            require(proxy_probe() == proxy, "Cgroup Docker đã đổi trong khi thử. Không lưu.")
-        if proxy or proxy_group(state["old"]):
-            paths.append(PROXY_HOOK)
-        for path in paths[1:]:
-            require(not path.exists() or managed(path), "Không ghi đè " + str(path))
-        unit = f"""{OWN}
+def _host_commit_files(cfg, old):
+    paths = [HOST_CFG, HOST_UNIT, HOST_HOOK]
+    proxy = proxy_group(cfg)
+    if proxy:
+        require(proxy_probe() == proxy, "Cgroup Docker đã đổi trong khi thử. Không lưu.")
+    if proxy or proxy_group(old):
+        paths.append(PROXY_HOOK)
+    for path in paths[1:]:
+        require(not path.exists() or managed(path), "Không ghi đè " + str(path))
+    unit = f"""{OWN}
 [Unit]
 Description=Ponta Console VPS and Docker firewall
 DefaultDependencies=no
@@ -2881,7 +3073,18 @@ ExecStart={EXEC} _restore-input
 [Install]
 WantedBy=multi-user.target
 """
-        hook = f"{OWN}\n[Service]\nExecStartPost={EXEC} _restore-input\nExecReload={EXEC} _restore-input\n"
+    hook = f"{OWN}\n[Service]\nExecStartPost={EXEC} _restore-input\nExecReload={EXEC} _restore-input\n"
+    return paths, proxy, unit, hook
+
+
+def host_commit(token):
+    with lock(HOST_LOCK, True):
+        require(HOST_PENDING.exists(), "Lần thử đã kết thúc.")
+        state = json.loads(read(HOST_PENDING))
+        require(state["token"] == token and time.monotonic() < state["deadline"]
+                and host_saved() == state["old"], "Lần thử hết hạn hoặc cấu hình đã đổi.")
+        cfg = state["new"]
+        paths, proxy, unit, hook = _host_commit_files(cfg, state["old"])
         with transaction(paths, [HOST_UNIT.name]):
             if PROXY_HOOK in paths:
                 start = (f"{OWN}\n[Service]\nExecStartPre={EXEC} _proxy-start\n"
@@ -2903,11 +3106,7 @@ WantedBy=multi-user.target
     say("Đã lưu · " + scope_summary(cfg) if cfg else "Đã gỡ firewall VPS/Docker của Console.")
 
 
-def host_trial(old, cfg):
-    root()
-    if cfg == old:
-        say("Không có thay đổi.")
-        return
+def _host_trial_preview(old, cfg):
     if cfg is not None:
         host_validate(cfg)
     require(shutil.which("nft", path=ENV["PATH"]), "Thiếu nftables. Chọn 3 → 9 để cài.")
@@ -2928,6 +3127,23 @@ def host_trial(old, cfg):
     scope_preview(old, cfg)
     say("Giữ phiên hiện tại và thử đăng nhập SSH mới trước khi lưu.")
     confirm("Cài/cập nhật lệnh ponta-console và thử firewall trong 180 giây. Tự hoàn tác nếu chưa lưu.", "THU")
+    return present, batch
+
+
+def _host_trial_instructions(old, cfg):
+    say("Đang thử firewall. Kiểm tra phiên SSH mới và các dịch vụ cần thiết.")
+    if sections(old)[1] != sections(cfg)[1]:
+        say("Dùng máy ngoài WAN thử kết nối mới qua IPv4 và IPv6. Không dùng localhost để kiểm tra.")
+        if proxy_group(cfg):
+            say("Xem bộ đếm ở phiên khác · sudo nft list chain inet", HOST_TABLE, PROXY_CHAIN)
+
+
+def host_trial(old, cfg):
+    root()
+    if cfg == old:
+        say("Không có thay đổi.")
+        return
+    present, batch = _host_trial_preview(old, cfg)
     token = secrets.token_hex(8)
     unit = "ponta-input-revert-" + token
     armed = False
@@ -2938,30 +3154,36 @@ def host_trial(old, cfg):
             install_app()
             deadline = time.monotonic() + 180
             HOST_PENDING.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            state = dict(token=token, old=old, new=cfg, deadline=deadline)
+            state = {'token': token, 'old': old, 'new': cfg, 'deadline': deadline}
             put(HOST_PENDING, json.dumps(state), 0o600)
             try:
-                run("systemd-run", "--unit=" + unit, "--on-active=180s", "--timer-property=AccuracySec=1s",
-                    "--property=Restart=on-failure", "--property=RestartSec=10s",
-                    "/usr/bin/python3", "-I", APP, "_rollback-input", token)
-                require(active(unit + ".timer"), "Không bật được hẹn giờ. Chưa áp dụng firewall.")
+                run("systemd-run", SYSTEMD_UNIT_OPTION + unit, "--on-active=180s", SYSTEMD_TIMER_ACCURACY,
+                    SYSTEMD_RESTART_ON_FAILURE, "--property=RestartSec=10s",
+                    PYTHON_BIN, "-I", APP, "_rollback-input", token)
+                require(active(unit + TIMER_SUFFIX), "Không bật được hẹn giờ. Chưa áp dụng firewall.")
                 armed = True
             finally:
                 if not armed:
                     HOST_PENDING.unlink(missing_ok=True)
             if batch:
                 nft(batch)
-        say("Đang thử firewall. Kiểm tra phiên SSH mới và các dịch vụ cần thiết.")
-        if sections(old)[1] != sections(cfg)[1]:
-            say("Dùng máy ngoài WAN thử kết nối mới qua IPv4 và IPv6. Không dùng localhost để kiểm tra.")
-            if proxy_group(cfg):
-                say("Xem bộ đếm ở phiên khác · sudo nft list chain inet", HOST_TABLE, PROXY_CHAIN)
+        _host_trial_instructions(old, cfg)
         if input("Nhập LUU để giữ sau reboot, Enter để hoàn tác ngay › ").strip() == "LUU":
             host_commit(token)
     finally:
         if armed:
             host_rollback(token)
-            run(*SYS, "stop", unit + ".timer", check=False)
+            run(*SYS, "stop", unit + TIMER_SUFFIX, check=False)
+
+
+def _host_report_saved_ports(cfg):
+    for title, part in zip(("VPS", "Docker"), sections(cfg)):
+        if not part:
+            continue
+        if title == "Docker":
+            say("WAN", ",".join(part["wan"]), "→ bridge", ",".join(part["bridges"]))
+        for name, value in sorted(part["ports"].items()):
+            say(title, name, "·", "chỉ cho " + ", ".join(value) if isinstance(value, list) else value.upper())
 
 
 def host_report():
@@ -2971,13 +3193,7 @@ def host_report():
     if HOST_PENDING.exists():
         say("Đang thử firewall · mục 3 → 7 để hoàn tác.")
     say("Đã lưu ·", scope_summary(cfg))
-    for title, part in zip(("VPS", "Docker"), sections(cfg)):
-        if not part:
-            continue
-        if title == "Docker":
-            say("WAN", ",".join(part["wan"]), "→ bridge", ",".join(part["bridges"]))
-        for name, value in sorted(part["ports"].items()):
-            say(title, name, "·", "chỉ cho " + ", ".join(value) if isinstance(value, list) else value.upper())
+    _host_report_saved_ports(cfg)
     published_report()
     if HOST_PENDING.exists():
         say("Cấu hình đang thử ·", scope_summary(json.loads(read(HOST_PENDING))["new"]))
@@ -2997,23 +3213,7 @@ def host_report():
     say(run("ss", "-lntup"))
 
 
-def host_menu():
-    root()
-    old = host_saved()
-    vps, docker = sections(old)
-    n = choose("Firewall  /  VPS và Docker", [
-        "Trạng thái, quy tắc và cổng đang mở",
-        "Mở cổng TCP/UDP cho mọi nguồn",
-        "Chặn cổng TCP/UDP",
-        "Chỉ cho phép IP hoặc CIDR trên cổng",
-        "Xóa quy tắc cổng, về chính sách mặc định",
-        "Đổi chính sách mặc định ACCEPT / DROP",
-        "Hoàn tác lần thử đang chờ",
-        "Gỡ bộ lọc theo phạm vi",
-        "Cài nftables và iproute2 qua APT",
-        "Đổi giao diện WAN và bridge Docker",
-        "Bật / tắt lọc docker-proxy · IPv4 + IPv6",
-    ], "Đã lưu · " + scope_summary(old) + "\nQuy tắc mới cho Docker dùng cổng publish phía VPS.")
+def _host_menu_special(n, old, vps, docker):
     if n == 0:
         return show_pages("Firewall  /  VPS và Docker", host_report)
     if n == 6:
@@ -3036,6 +3236,12 @@ def host_menu():
     if n == 9:
         require(docker, "Chưa quản lý Docker. Chọn 3 → 6 để khởi tạo.")
         return host_trial(old, {"vps": vps, "docker": dict(docker, **docker_interfaces(docker))})
+
+
+def _host_menu_choices(n):
+    policy = None
+    protocols = ports = ()
+    value = None
     scope = choose("Phạm vi áp dụng", ["VPS · INPUT", "Docker · WAN → cổng publish",
                                       "Cả hai · cùng số cổng trên VPS và Docker"],
                    "Khi bật lần đầu, VPS mặc định ACCEPT, Docker mặc định DROP.\n"
@@ -3054,6 +3260,34 @@ def host_menu():
             value = host_sources(input("IP/CIDR cách nhau bằng dấu phẩy › "))
         else:
             value = {1:"accept", 2:"drop", 4:None}[n]
+    return scope, policy, protocols, ports, value
+
+
+def _host_menu_part(prev, i):
+    if prev is None:
+        part = {"policy": "drop" if i else "accept", "ports": {}}
+        if i:
+            part.update(docker_interfaces(None))
+            part["proxy_group"] = proxy_probe()
+    else:
+        part = dict(prev, ports=dict(prev["ports"]))
+    return part
+
+
+def _host_menu_apply_values(part, n, policy, protocols, ports, value):
+    if n == 5:
+        part["policy"] = policy
+    else:
+        for protocol in protocols:
+            for port in ports:
+                key = f"{protocol}/{port}"
+                if value is None:
+                    part["ports"].pop(key, None)
+                else:
+                    part["ports"][key] = value
+
+
+def _host_menu_parts(n, scope, vps, docker, policy, protocols, ports, value):
     parts = [vps, docker]
     for i in ([0, 1] if scope == 2 else [scope]):
         prev = parts[i]
@@ -3062,25 +3296,125 @@ def host_menu():
             continue
         if n == 4 and prev is None:
             continue
-        if prev is None:
-            part = {"policy": "drop" if i else "accept", "ports": {}}
-            if i:
-                part.update(docker_interfaces(None))
-                part["proxy_group"] = proxy_probe()
-        else:
-            part = dict(prev, ports=dict(prev["ports"]))
-        if n == 5:
-            part["policy"] = policy
-        else:
-            for protocol in protocols:
-                for port in ports:
-                    key = f"{protocol}/{port}"
-                    if value is None:
-                        part["ports"].pop(key, None)
-                    else:
-                        part["ports"][key] = value
+        part = _host_menu_part(prev, i)
+        _host_menu_apply_values(part, n, policy, protocols, ports, value)
         parts[i] = part
+    return parts
+
+
+def host_menu():
+    root()
+    old = host_saved()
+    vps, docker = sections(old)
+    n = choose("Firewall  /  VPS và Docker", [
+        "Trạng thái, quy tắc và cổng đang mở",
+        "Mở cổng TCP/UDP cho mọi nguồn",
+        "Chặn cổng TCP/UDP",
+        "Chỉ cho phép IP hoặc CIDR trên cổng",
+        "Xóa quy tắc cổng, về chính sách mặc định",
+        "Đổi chính sách mặc định ACCEPT / DROP",
+        "Hoàn tác lần thử đang chờ",
+        "Gỡ bộ lọc theo phạm vi",
+        "Cài nftables và iproute2 qua APT",
+        "Đổi giao diện WAN và bridge Docker",
+        "Bật / tắt lọc docker-proxy · IPv4 + IPv6",
+    ], "Đã lưu · " + scope_summary(old) + "\nQuy tắc mới cho Docker dùng cổng publish phía VPS.")
+    if n in (0, 6, 8, 9, 10):
+        return _host_menu_special(n, old, vps, docker)
+    scope, policy, protocols, ports, value = _host_menu_choices(n)
+    parts = _host_menu_parts(n, scope, vps, docker, policy, protocols, ports, value)
     host_trial(old, {"vps": parts[0], "docker": parts[1]} if parts[1] else parts[0])
+
+
+def _call_ui_forward():
+    n = choose(
+        "Mạng  /  FORWARD",
+        [
+            "Xem chain và các rule hiện tại",
+            "Cho Docker ra Internet · IPv4",
+            "Mở FORWARD · policy ACCEPT và dọn rule Docker cũ",
+            "Gỡ cấu hình FORWARD và khôi phục rule gốc",
+            "Hoàn tác lần thử đang chờ",
+        ],
+        "Thử 5 phút trước khi lưu. Không thay đổi cấu hình VPN hay NAT.",
+    )
+    if n == 0:
+        show_pages("FORWARD", inspect_fw)
+    elif n == 4:
+        root()
+        rollback()
+    else:
+        fw_choose(["", "docker", "open", "off"][n])
+
+
+def _call_ui_maintenance():
+    n = choose(
+        "Bảo trì  /  Chạy thủ công",
+        [
+            "Docker · xem trước, không xóa",
+            "Docker · dọn mặc định",
+            "Docker · all, có thể xóa volume",
+            "Docker · nuke, có thể xóa volume",
+            "IPsum · cập nhật theo mức đã chọn",
+            "IPsum · khôi phục từ cache",
+            "Cloudflare · cập nhật Real IP",
+            "Chạy cả ba tác vụ",
+        ],
+    )
+    if n < 4:
+        execute("run", "docker", ["default", "default", "all", "nuke"][n], dry=n == 0)
+    elif n == 5:
+        execute("restore")
+    else:
+        execute("run", {4: "ipsum", 6: "cloudflare", 7: "all"}[n])
+
+
+def _call_ui_schedule():
+    n = choose(
+        "Lịch tự động  /  systemd",
+        ["Trạng thái và lịch chạy", "Đổi giờ chạy", "Bật timer", "Tắt timer"],
+    )
+    t = pick_task(n != 1)
+    if n == 1:
+        say("Hiện tại", calendar(t))
+        say("Ví dụ 03:00 hoặc *-*-* 00,06,12,18:00:00")
+        s = input("Lịch mới › ").strip()
+        if re.fullmatch(r"\d{2}:\d{2}", s):
+            s = "*-*-* " + s + ":00"
+        screen("Xác nhận lịch mới")
+        execute("schedule", t, cal=s)
+    elif n == 0:
+        show_pages("Trạng thái", execute, "status", t)
+    else:
+        execute("enable" if n == 2 else "disable", t)
+
+
+def _call_ui_monitor():
+    n = choose(
+        "Theo dõi", ["Kiểm tra điều kiện", "Kiểm tra sức khỏe", "Nhật ký hoạt động", "IP bị chặn"]
+    )
+    show_pages(
+        ["Điều kiện", "Sức khỏe", "Nhật ký", "IP bị chặn"][n],
+        execute,
+        ["check", "health", "logs", "blocked"][n],
+        pick_task() if n in (0, 2) else "all",
+    )
+
+
+def _call_ui_settings():
+    n = choose(
+        "Cài đặt  /  Quản lý",
+        [
+            "Cài hoặc cập nhật riêng lệnh ponta-console",
+            "Cài / chuyển timer bảo trì sang Python",
+            "Gỡ timer bảo trì, giữ dữ liệu",
+            "Cài gói phụ trợ qua APT",
+            "Đổi múi giờ VPS · Asia/Ho_Chi_Minh (UTC+07:00)",
+        ],
+    )
+    if n == 4:
+        return set_vietnam_zone()
+    execute(["upgrade", "install", "uninstall", "deps"][n], pick_task() if n in (1, 2) else "all")
 
 
 def call_ui(group):
@@ -3090,132 +3424,67 @@ def call_ui(group):
         say("Đang kiểm tra mạng host và Docker, vui lòng chờ…")
         show_pages("Mạng Docker", netcheck)
     elif group == 1:
-        n = choose(
-            "Mạng  /  FORWARD",
-            [
-                "Xem chain và các rule hiện tại",
-                "Cho Docker ra Internet · IPv4",
-                "Mở FORWARD · policy ACCEPT và dọn rule Docker cũ",
-                "Gỡ cấu hình FORWARD và khôi phục rule gốc",
-                "Hoàn tác lần thử đang chờ",
-            ],
-            "Thử 5 phút trước khi lưu. Không thay đổi cấu hình VPN hay NAT.",
-        )
-        if n == 0:
-            show_pages("FORWARD", inspect_fw)
-        elif n == 4:
-            root()
-            rollback()
-        else:
-            fw_choose(["", "docker", "open", "off"][n])
+        _call_ui_forward()
     elif group == 2:
         host_menu()
     elif group == 3:
         nb_menu()
     elif group == 4:
-        n = choose(
-            "Bảo trì  /  Chạy thủ công",
-            [
-                "Docker · xem trước, không xóa",
-                "Docker · dọn mặc định",
-                "Docker · all, có thể xóa volume",
-                "Docker · nuke, có thể xóa volume",
-                "IPsum · cập nhật theo mức đã chọn",
-                "IPsum · khôi phục từ cache",
-                "Cloudflare · cập nhật Real IP",
-                "Chạy cả ba tác vụ",
-            ],
-        )
-        if n < 4:
-            execute("run", "docker", ["default", "default", "all", "nuke"][n], dry=n == 0)
-        elif n == 5:
-            execute("restore")
-        else:
-            execute("run", {4: "ipsum", 6: "cloudflare", 7: "all"}[n])
+        _call_ui_maintenance()
     elif group == 5:
-        n = choose(
-            "Lịch tự động  /  systemd",
-            ["Trạng thái và lịch chạy", "Đổi giờ chạy", "Bật timer", "Tắt timer"],
-        )
-        t = pick_task(n != 1)
-        if n == 1:
-            say("Hiện tại", calendar(t))
-            say("Ví dụ 03:00 hoặc *-*-* 00,06,12,18:00:00")
-            s = input("Lịch mới › ").strip()
-            if re.fullmatch(r"\d{2}:\d{2}", s):
-                s = "*-*-* " + s + ":00"
-            screen("Xác nhận lịch mới")
-            execute("schedule", t, cal=s)
-        else:
-            show_pages("Trạng thái", execute, "status", t) if n == 0 else execute(
-                "enable" if n == 2 else "disable", t
-            )
+        _call_ui_schedule()
     elif group == 6:
-        n = choose(
-            "Theo dõi", ["Kiểm tra điều kiện", "Kiểm tra sức khỏe", "Nhật ký hoạt động", "IP bị chặn"]
-        )
-        show_pages(
-            ["Điều kiện", "Sức khỏe", "Nhật ký", "IP bị chặn"][n],
-            execute,
-            ["check", "health", "logs", "blocked"][n],
-            pick_task() if n in (0, 2) else "all",
-        )
+        _call_ui_monitor()
     elif group == 7:
-        n = choose(
-            "Cài đặt  /  Quản lý",
+        _call_ui_settings()
+
+
+def _menu_iteration():
+    global INTERACTIVE, MENU_ACTIVE
+    try:
+        group = choose(
+            OVERVIEW_TITLE,
             [
-                "Cài hoặc cập nhật riêng lệnh ponta-console",
-                "Cài / chuyển timer bảo trì sang Python",
-                "Gỡ timer bảo trì, giữ dữ liệu",
-                "Cài gói phụ trợ qua APT",
-                "Đổi múi giờ VPS · Asia/Ho_Chi_Minh (UTC+07:00)",
+                "Kiểm tra mạng Docker",
+                "Quản lý FORWARD",
+                "Firewall · Cổng và IP",
+                "NetBird · Exit Node",
+                "Chạy tác vụ bảo trì",
+                "Lịch chạy và trạng thái",
+                "Kiểm tra và nhật ký",
+                "Cài đặt và nâng cấp",
             ],
+            home=True,
         )
-        if n == 4:
-            return set_vietnam_zone()
-        execute(["upgrade", "install", "uninstall", "deps"][n], pick_task() if n in (1, 2) else "all")
+    except (Back, KeyboardInterrupt, EOFError):
+        return False
+    try:
+        INTERACTIVE = MENU_ACTIVE = True
+        call_ui(group)
+    except Back:
+        return True
+    except EOFError:
+        return False
+    except KeyboardInterrupt:
+        say("Đã ngắt.")
+    except (Error, ValueError, OSError, sp.SubprocessError) as e:
+        print(paint("  ×  " + safe(e), "1;31"))
+    finally:
+        INTERACTIVE = MENU_ACTIVE = False
+    try:
+        input(paint("\n  Enter ↵  Về trang chính  ", "1;36"))
+    except (KeyboardInterrupt, EOFError):
+        return False
+    return True
 
 
 def menu():
-    global INTERACTIVE, MENU_ACTIVE
     require(sys.stdin.isatty() and sys.stdout.isatty(), "Menu cần terminal. Dùng --help để xem CLI.")
     if tty():
         print("\033[?1049h", end="", flush=True)
     try:
         while True:
-            try:
-                group = choose(
-                    "Tổng quan",
-                    [
-                        "Kiểm tra mạng Docker",
-                        "Quản lý FORWARD",
-                        "Firewall · Cổng và IP",
-                        "NetBird · Exit Node",
-                        "Chạy tác vụ bảo trì",
-                        "Lịch chạy và trạng thái",
-                        "Kiểm tra và nhật ký",
-                        "Cài đặt và nâng cấp",
-                    ],
-                    home=True,
-                )
-            except (Back, KeyboardInterrupt, EOFError):
-                break
-            try:
-                INTERACTIVE = MENU_ACTIVE = True
-                call_ui(group)
-            except Back:
-                continue
-            except EOFError:
-                break
-            except KeyboardInterrupt:
-                say("Đã ngắt.")
-            except (Error, ValueError, OSError, sp.SubprocessError) as e:
-                print(paint("  ×  " + safe(e), "1;31"))
-            finally:
-                INTERACTIVE = MENU_ACTIVE = False
-            try:
-                input(paint("\n  Enter ↵  Về trang chính  ", "1;36"))
-            except (KeyboardInterrupt, EOFError):
+            if not _menu_iteration():
                 break
     finally:
         if tty():
@@ -3225,10 +3494,9 @@ def menu():
 # Shared scheduled jobs, retention policy, audit trail and local notifications.
 PM_HOME = Path('/var/lib/pontamanager')
 PM_PREF = PM_HOME / 'preferences.json'
-PM_DEFAULT = dict(ipsum_level=3,days=7, protect='', email='', notify='error', mode='safe', disk=90)
+PM_DEFAULT = {'ipsum_level': 3, 'days': 7, 'protect': '', 'email': '', 'notify': 'error', 'mode': 'safe', 'disk': 90}
 PM_TYPES = {'builder','image','unused','container','network','volume'}
-PM_MODES = dict(safe=['builder','image'], standard=['builder','image','container','network'],
-                deep=['builder','unused','container','network'])
+PM_MODES = {'safe': ['builder','image'], 'standard': ['builder','image','container','network'], 'deep': ['builder','unused','container','network']}
 
 
 def pm_settings(data=None):
@@ -3280,7 +3548,7 @@ def pm_time(ts):
     try:
         if not isinstance(ts,str):return 0
         ts=re.sub(r' ([-+]\d{2})(\d{2})(?: [A-Za-z0-9+-]+)?$',r'\1:\2',ts)
-        return dt.datetime.fromisoformat(re.sub(r'\.\d+(?=Z|[+-])','',ts).replace('Z','+00:00')).timestamp()
+        return dt.datetime.fromisoformat(re.sub(r'\.\d+(?=[Z+-])','',ts).replace('Z','+00:00')).timestamp()
     except (ValueError,OverflowError,OSError,TypeError):
         return 0
 
@@ -3299,6 +3567,42 @@ def pm_objects(kind, ids):
             yield [json.loads(x) for x in line.split('\t')]
 
 
+def _pm_policy_containers(add, protected):
+    ids=pm_docker('ps','-aq','--no-trunc','--filter','status=exited').split()
+    for ident,name,state,labels in pm_objects('container',ids):
+        name=name.lstrip('/')
+        if state['Status']=='exited' and name not in protected:
+            add('container',ident,name,state['FinishedAt'],labels)
+
+
+def _pm_policy_networks(add):
+    ids=pm_docker('network','ls','-q','--no-trunc','--filter',DANGLING_FILTER).split()
+    for ident,name,ts,labels,containers,scope in pm_objects('network',ids):
+        if not containers and scope=='local' and name not in ('host','none','bridge'):
+            add('network',ident,name,ts,labels)
+
+
+def _pm_policy_images(add, types):
+    used=set()
+    ids=pm_docker('ps','-aq','--no-trunc').split()
+    for start in range(0,len(ids),40):
+        used.update(pm_docker('container','inspect','--format','{{.Image}}','--',*ids[start:start+40]).split())
+    flags=['--filter',DANGLING_FILTER] if 'image' in types else []
+    ids=sorted(set(pm_docker('image','ls','--no-trunc','-q',*flags).split())-used)
+    for ident,tags,ts,labels in pm_objects('image',ids):
+        if 'image' in types and tags and any(t!='<none>:<none>' for t in tags):
+            continue
+        if not tags or len(tags)<=1:
+            add('image',ident,', '.join(tags or []) or ident[:21],ts,labels)
+
+
+def _pm_policy_volumes(add):
+    ids=pm_docker('volume','ls','-q','--filter',DANGLING_FILTER).split()
+    for name,ts,labels,driver,scope in pm_objects('volume',ids):
+        if scope=='local' and driver=='local':
+            add('volume',name,name,ts,labels)
+
+
 def pm_policy(types,days,protect):
     require(isinstance(types,list) and types and set(types)<=PM_TYPES and
             not {'image','unused'}<=set(types),'Select cleanup types')
@@ -3310,35 +3614,15 @@ def pm_policy(types,days,protect):
         when=pm_time(ts)
         if not when or when>=cutoff or (labels or {}).get('ponta.protect','').lower() in ('1','true','yes'):
             return
-        result.append(dict(kind=kind,id=ident,label=label,ts=int(when)))
+        result.append({'kind': kind, 'id': ident, 'label': label, 'ts': int(when)})
     if 'container' in types:
-        ids=pm_docker('ps','-aq','--no-trunc','--filter','status=exited').split()
-        for ident,name,state,labels in pm_objects('container',ids):
-            name=name.lstrip('/')
-            if state['Status']=='exited' and name not in protected:
-                add('container',ident,name,state['FinishedAt'],labels)
+        _pm_policy_containers(add, protected)
     if 'network' in types:
-        ids=pm_docker('network','ls','-q','--no-trunc','--filter','dangling=true').split()
-        for ident,name,ts,labels,containers,scope in pm_objects('network',ids):
-            if not containers and scope=='local' and name not in ('host','none','bridge'):
-                add('network',ident,name,ts,labels)
+        _pm_policy_networks(add)
     if 'image' in types or 'unused' in types:
-        used=set()
-        ids=pm_docker('ps','-aq','--no-trunc').split()
-        for start in range(0,len(ids),40):
-            used.update(pm_docker('container','inspect','--format','{{.Image}}','--',*ids[start:start+40]).split())
-        flags=['--filter','dangling=true'] if 'image' in types else []
-        ids=sorted(set(pm_docker('image','ls','--no-trunc','-q',*flags).split())-used)
-        for ident,tags,ts,labels in pm_objects('image',ids):
-            if 'image' in types and tags and any(t!='<none>:<none>' for t in tags):
-                continue
-            if not tags or len(tags)<=1:
-                add('image',ident,', '.join(tags or []) or ident[:21],ts,labels)
+        _pm_policy_images(add, types)
     if 'volume' in types:
-        ids=pm_docker('volume','ls','-q','--filter','dangling=true').split()
-        for name,ts,labels,driver,scope in pm_objects('volume',ids):
-            if scope=='local' and driver=='local':
-                add('volume',name,name,ts,labels)
+        _pm_policy_volumes(add)
     return result
 
 
@@ -3407,27 +3691,53 @@ def pm_scheduled(task):
         pm_audit('disk.threshold',False,f'{100*usage.used/usage.total:.1f}%')
 
 
-def main(argv):
-    os.umask(0o027)
-    if argv and argv[0].startswith("_"):
-        root()
-        if argv == ["_proxy-start"]:
-            return proxy_start()
-        if len(argv) == 2 and argv[0] == "_nb-revert":
-            return nb_revert(argv[1])
-        if argv == ["_restore-input"]:
-            return host_restore()
-        if len(argv) == 2 and argv[0] == "_rollback-input":
-            return host_rollback(argv[1])
-        if argv == ["_restore-fw"]:
-            return restore_fw()
-        if argv == ["_ensure-ipsum"]:
-            return job("ipsum", "ensure")
-        if len(argv) == 2 and argv[0] == "_rollback":
-            return rollback(argv[1])
-        if len(argv) == 2 and argv[0] == "_scheduled" and argv[1] in JOBS:
-            return pm_scheduled(argv[1])
-        raise Error("Lệnh nội bộ không hợp lệ.")
+def _main_internal(argv):
+    root()
+    if argv == ["_proxy-start"]:
+        return proxy_start()
+    if len(argv) == 2 and argv[0] == "_nb-revert":
+        return nb_revert(argv[1])
+    if argv == ["_restore-input"]:
+        return host_restore()
+    if len(argv) == 2 and argv[0] == "_rollback-input":
+        return host_rollback(argv[1])
+    if argv == ["_restore-fw"]:
+        return restore_fw()
+    if argv == ["_ensure-ipsum"]:
+        return job("ipsum", "ensure")
+    if len(argv) == 2 and argv[0] == "_rollback":
+        return rollback(argv[1])
+    if len(argv) == 2 and argv[0] == "_scheduled" and argv[1] in JOBS:
+        return pm_scheduled(argv[1])
+    raise Error("Lệnh nội bộ không hợp lệ.")
+
+
+def _main_subparser_arguments(sub, name):
+    if name in ("check", "install", "run", "enable", "disable", "status", "logs", "uninstall"):
+        sub.add_argument("t", choices=["all", *JOBS], nargs="?", default="all")
+    if name in ("install", "upgrade", "deps", "run", "schedule", "enable", "disable", "uninstall"):
+        sub.add_argument("--yes", "-y", dest="yes", action="store_true")
+    if name == "schedule":
+        sub.add_argument("t", choices=list(JOBS))
+        sub.add_argument("cal")
+    if name == "firewall":
+        sub.add_argument("operation", choices=["status", "rollback"], nargs="?", default="status")
+    if name == "netbird":
+        sub.add_argument("operation", choices=["status", "networks", "up", "down", "exit", "off", "rollback", "install"],
+                         nargs="?", default="status")
+    if name == "netcheck":
+        sub.add_argument("target", nargs="?")
+    if name in ("logs", "blocked"):
+        sub.add_argument("--follow", action="store_true")
+    if name == "run":
+        sub.add_argument("--dry-run", dest="dry", action="store_true")
+        flags = sub.add_mutually_exclusive_group()
+        for m in ("all", "nuke"):
+            flags.add_argument("--" + m, dest="mode", action="store_const", const=m)
+        sub.set_defaults(mode="default")
+
+
+def _main_parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--version", action="version", version=VERSION)
     commands = p.add_subparsers(dest="action")
@@ -3454,35 +3764,21 @@ def main(argv):
         "forward",
         "rollback",
     ):
-        sub = commands.add_parser(name)
-        if name in ("check", "install", "run", "enable", "disable", "status", "logs", "uninstall"):
-            sub.add_argument("t", choices=["all", *JOBS], nargs="?", default="all")
-        if name in ("install", "upgrade", "deps", "run", "schedule", "enable", "disable", "uninstall"):
-            sub.add_argument("--yes", "-y", dest="yes", action="store_true")
-        if name == "schedule":
-            sub.add_argument("t", choices=list(JOBS))
-            sub.add_argument("cal")
-        if name == "firewall":
-            sub.add_argument("operation", choices=["status", "rollback"], nargs="?", default="status")
-        if name == "netbird":
-            sub.add_argument("operation", choices=["status", "networks", "up", "down", "exit", "off", "rollback", "install"],
-                             nargs="?", default="status")
-        if name == "netcheck":
-            sub.add_argument("target", nargs="?")
-        if name in ("logs", "blocked"):
-            sub.add_argument("--follow", action="store_true")
-        if name == "run":
-            sub.add_argument("--dry-run", dest="dry", action="store_true")
-            flags = sub.add_mutually_exclusive_group()
-            for m in ("all", "nuke"):
-                flags.add_argument("--" + m, dest="mode", action="store_const", const=m)
-            sub.set_defaults(mode="default")
+        _main_subparser_arguments(commands.add_parser(name), name)
+    return p
+
+
+def main(argv):
+    os.umask(0o027)
+    if argv and argv[0].startswith("_"):
+        return _main_internal(argv)
+    p = _main_parser()
     args = vars(p.parse_args(argv))
     a = args.pop("action")
     if a in (None, "menu"):
         return menu()
     if a == "dashboard":
-        screen("Tổng quan")
+        screen(OVERVIEW_TITLE)
         return dashboard()
     if a == "netbird":
         return nb_action(args["operation"])

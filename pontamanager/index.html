@@ -165,21 +165,21 @@ const tabs=[
 ['logs','Nhật ký','Logs','M4 4h16v16H4zM8 9l3 3-3 3M13 15h4'],
 ['backup','Sao lưu','Backups','M3 4h18v5H3zM5 9v11h14V9M10 13h4'],
 ['settings','Cài đặt','Settings','M3 6h5m4 0h9M3 18h10m4 0h4M8 4h4v4H8zM13 16h4v4h-4z']];
-const val=id=>$('#'+id)?.value||'',num=id=>Number(val(id)),date=x=>x?new Date(x*1000).toLocaleString(lang==='vi'?'vi-VN':'en-GB',{hour12:false}):'—';
-function size(n){let i=0;for(;Math.abs(n)>=1024&&i<4;i++)n/=1024;return n.toFixed(1)+' '+['B','KiB','MiB','GiB','TiB'][i]}
+const val=id=>$('#'+id)?.value||'',num=id=>Number(val(id)),date=x=>{const locale=lang==='vi'?'vi-VN':'en-GB';return x?new Date(x*1000).toLocaleString(locale,{hour12:false}):'—'};
+function size(n){let i=0;for(;Math.abs(n)>=1024&&i<4;i++){n/=1024}return n.toFixed(1)+' '+['B','KiB','MiB','GiB','TiB'][i]}
 const btn=(id,txt,cl='')=>'<button type="button" data-act="'+id+'" class="'+cl+'">'+txt+'</button>';
 const field=(id,txt,v='',type='text')=>'<label>'+txt+'<input autocomplete="off" id="'+id+'" type="'+type+'" value="'+esc(v)+'"></label>';
 const select=(id,txt,options,v)=>'<label>'+txt+'<select id="'+id+'">'+options.map(o=>{let [a,b]=Array.isArray(o)?o:[o,o];return '<option value="'+esc(a)+'" '+(a===v?'selected':'')+'>'+esc(b)+'</option>'}).join('')+'</select></label>';
 const tag=(v,ok=true)=>'<span class="tag '+(ok?'':'off')+'">'+esc(v)+'</span>',box=(h,s)=>'<div class="box"><h2>'+h+'</h2>'+s+'</div>',bar=s=>'<div class="bar">'+s+'</div>',form=s=>'<div class="form">'+s+'</div>',note=s=>'<div class="note">'+s+'</div>',pre=s=>'<pre>'+esc(s||'—')+'</pre>',det=(h,s)=>'<details><summary>'+h+'</summary>'+pre(s)+'</details>';
 const table=(heads,rows)=>'<div class="scroll"><table><thead><tr>'+heads.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
 const check=(id,label,on=false)=>'<label class="check"><input type="checkbox" id="'+id+'" '+(on?'checked':'')+'>'+label+'</label>';
-const tasks=['docker','ipsum','cloudflare'];
+const tasks=new Set(['docker','ipsum','cloudflare']);
 function taskName(k){
  const names={install_release:['Cập nhật Ponta Manager','Update Ponta Manager'],revert_release:['Quay về bản trước','Revert release'],remove_cli:['Gỡ CLI và lịch bảo trì','Remove CLI and maintenance timers'],cleanup:['Dọn Docker','Docker cleanup'],settings:['Lưu tùy chọn','Save preferences'],test:['Gửi thư thử','Send test email'],logrotate:['Giới hạn log Docker','Docker log limits'],timer:['Cập nhật lịch chạy','Update schedule'],ipsum:['Cập nhật IPsum','Update IPsum'],restore_ipsum:['Khôi phục IPsum','Restore IPsum'],cloudflare:['Cập nhật Cloudflare Real IP','Update Cloudflare Real IP'],firewall:['Quy tắc tường lửa','Firewall rules'],forward:['Chuyển tiếp mạng','Network forwarding'],netbird:['Kết nối NetBird','NetBird connection'],zone:['Đổi múi giờ','Time zone'],backup:['Tạo bản sao','Create backup'],restore:['Khôi phục cấu hình','Restore configuration'],deps:['Cài gói phụ trợ','Install dependencies'],nft_install:['Cài nftables','Install nftables'],netcheck:['Kiểm tra mạng Docker','Docker connectivity'],'docker.space':['Dung lượng sau khi dọn Docker','Docker storage change'],'disk.threshold':['Ổ đĩa đã đến ngưỡng cảnh báo','Disk usage alert']};
  if(k?.startsWith('timer.'))return taskName(k==='timer.docker'?'cleanup':k.slice(6))+t(' theo lịch',' · scheduled');
  return t(...(Object.hasOwn(names,k)?names[k]:['Tác vụ','Task']));
 }
-const tech=(raw,open=false)=>raw?'<details'+(open?' open':'')+'><summary>'+t('Chi tiết kỹ thuật','Technical details')+'</summary>'+pre(raw)+'</details>':'';
+const tech=(raw,open=false)=>{const attr=open?' open':'';return raw?'<details'+attr+'><summary>'+t('Chi tiết kỹ thuật','Technical details')+'</summary>'+pre(raw)+'</details>':''};
 function advice(raw){
  const messages=[
  [/CLI required by firewall/i,'Firewall hoặc Docker vẫn cần CLI để khôi phục quy tắc. Hãy giữ CLI khi gỡ plugin.','Firewall or Docker still requires the CLI. Keep it when removing the plugin.'],
@@ -201,11 +201,21 @@ function advice(raw){
 }
 function failure(e){const raw=String(e.message||e);return '<div class="notice bad"><b>'+t('Chưa thể thực hiện','Unable to proceed')+'</b><div>'+esc(advice(raw))+'</div>'+tech(raw)+'</div>'}
 function error(e){$('#notify').innerHTML=failure(e)}
+function eventState(x,undone,disk){
+ if(undone)return t('Đã hoàn tác','Reverted');
+ if(disk)return t('Cảnh báo','Warning');
+ return x.ok?t('Hoàn tất','Completed'):t('Thất bại','Failed');
+}
+function eventDescription(x,disk){
+ if(x.event==='docker.space'&&Number.isFinite(x.before-x.after))return size(x.before)+' → '+size(x.after);
+ if(disk)return x.message;
+ return x.ok?'':advice(x.message);
+}
 function eventList(xs){
  return xs.map(x=>{
   const undone=x.message==='Rollback',disk=x.event==='disk.threshold';
-  const state=undone?t('Đã hoàn tác','Reverted'):disk?t('Cảnh báo','Warning'):x.ok?t('Hoàn tất','Completed'):t('Thất bại','Failed');
-  const desc=x.event==='docker.space'&&Number.isFinite(x.before-x.after)?size(x.before)+' → '+size(x.after):disk?x.message:!x.ok?advice(x.message):'';
+  const state=eventState(x,undone,disk);
+  const desc=eventDescription(x,disk);
   return '<div class="event">'+(x.ok?tag(state,!undone):'<span class="tag bad">'+state+'</span>')+'<div class="eventbody"><b>'+esc(taskName(x.event))+'</b>'+(desc?'<p>'+esc(desc)+'</p>':'')+(!x.ok&&!disk?tech(x.message):'')+'</div><small class="push">'+date(x.ts)+'</small></div>';
  }).join('')||'<p>'+t('Chưa có hoạt động','No activity yet')+'</p>'
 }
@@ -214,6 +224,11 @@ function review(params,plan){
  const add=(v,e,value)=>rows.push([esc(t(v,e)),esc(value??'—')]);
  const desc=(val,vi)=>lang==='vi'&&Object.hasOwn(vi,val)?vi[val]:val;
  const mode={install:'Cài đặt',disable:'Tắt',enable:'Bật',uninstall:'Gỡ lịch',schedule:'Đổi lịch',up:'Kết nối',down:'Ngắt kết nối',off:'Tắt',exit:'Chọn đường ra',accept:'Cho phép',drop:'Chặn',restrict:'Giới hạn nguồn',delete:'Xóa quy tắc',policy:'Chính sách mặc định',interfaces:'Đổi giao diện mạng',proxy:'Bật lọc proxy',unproxy:'Tắt lọc proxy',remove:'Gỡ bộ lọc',open:'Cho phép chuyển tiếp',docker:'Docker → WAN'};
+ reviewPrimary(a,params,plan,add,desc);
+ reviewSecondary(a,params,plan,add,desc,mode);
+ return (plan.warning?'<div class="notice bad">'+t('Có thể mất quyền truy cập trực tiếp aaPanel. Kiểm tra cổng quản trị và kết nối dự phòng.','Direct panel access may be lost. Verify your backup access.')+'</div>':'')+(rows.length?table([t('Mục','Setting'),t('Giá trị','Value')],rows):'')+tech(JSON.stringify(plan,null,2));
+}
+function reviewPrimary(a,params,plan,add,desc){
  if(a==='install_release'||a==='revert_release')add('Phiên bản','Version',plan.current+' → '+plan.target);
  if(a==='remove_cli'){
   add('Lệnh','Command',plan.cli);
@@ -229,13 +244,16 @@ function review(params,plan){
   if(plan.level<=2)add('Lưu ý','Caution',t('Danh sách lớn, có thể chặn nhầm SSH hoặc aaPanel. Kiểm tra quyền vào console VPS trước.','Large list. SSH and panel access may be blocked. Verify console access first.'));
  }
  if(a==='timer'){add('Tác vụ','Task',plan.key);add('Lịch','Schedule',plan.calendar)}
- if(a==='firewall'){
+ if(a==='firewall')reviewFirewall(params,plan,add);
+}
+function reviewFirewall(params,plan,add){
   add('Phạm vi','Scope',params.scope==='both'?'VPS + Docker':params.scope.toUpperCase());
   if(['accept','drop','restrict','delete'].includes(params.mode))add('Cổng','Ports',params.proto.toUpperCase()+' '+params.ports);
   if(params.mode==='restrict')add('Nguồn','Sources',params.sources);
   if(params.mode==='policy')add('Mặc định','Default',params.policy.toUpperCase());
   if(params.scope!=='vps'&&plan.cfg?.docker)add('WAN / Bridge','WAN / Bridge',plan.cfg.docker.wan.join(', ')+' → '+plan.cfg.docker.bridges.join(', '));
- }
+}
+function reviewSecondary(a,params,plan,add,desc,mode){
  if(a==='forward')add('Chuỗi','Chain',params.chain);
  if(params.mode)add('Thao tác','Action',desc(params.mode,mode));
  if(a==='netbird'&&params.mode==='exit')add('Exit Node','Exit node',params.target);
@@ -247,7 +265,11 @@ function review(params,plan){
   add('Dọn tự động','Cleanup',plan.mode+' · '+(plan.days??params.days)+t(' ngày',' days'));add('Bảo vệ','Protected',plan.protect||'—');
   add('Cảnh báo ổ đĩa','Disk threshold',plan.disk+'%');add('Email','Email',plan.email||'—');add('Thông báo','Notify',desc(plan.notify,{error:'Khi có lỗi',all:'Tất cả',off:'Tắt'}))
  }
- return (plan.warning?'<div class="notice bad">'+t('Có thể mất quyền truy cập trực tiếp aaPanel. Kiểm tra cổng quản trị và kết nối dự phòng.','Direct panel access may be lost. Verify your backup access.')+'</div>':'')+(rows.length?table([t('Mục','Setting'),t('Giá trị','Value')],rows):'')+tech(JSON.stringify(plan,null,2));
+}
+function completionText(task){
+ if(['install_release','revert_release'].includes(task))return t('Đóng plugin và tải lại trang aaPanel để dùng giao diện mới.','Close this plugin and reload aaPanel.');
+ if(task==='logrotate')return t('Khởi động lại Docker và tạo lại container khi thuận tiện để dùng giới hạn mới.','Restart Docker and recreate containers to apply the limits.');
+ return '';
 }
 function jobCard(d,buttons,step){
  const phase={queued:['Đang chờ','Queued'],running:['Đang thực hiện','In progress'],trial:['Chờ xác nhận','Confirmation needed'],saving:['Đang lưu','Saving'],undo:['Đang hoàn tác','Reverting'],rolledback:['Đã hoàn tác','Reverted'],done:['Hoàn tất','Completed'],error:['Thất bại','Failed']};
@@ -255,16 +277,19 @@ function jobCard(d,buttons,step){
  if(bad)text=advice(d.log);
  if(d.phase==='trial')text=t('Thử kết nối lại trước khi giữ thay đổi. Tự hoàn tác sau ','Reconnect before keeping changes. Automatic rollback in ')+d.remaining+t(' giây.',' seconds.');
  if(d.phase==='rolledback')text=t('Đã khôi phục cấu hình trước khi thử.','Previous configuration restored.');
- if(d.phase==='done'&&['install_release','revert_release'].includes(d.task))text=t('Đóng plugin và tải lại trang aaPanel để dùng giao diện mới.','Close this plugin and reload aaPanel.');
- if(d.phase==='done'&&d.task==='logrotate')text=t('Khởi động lại Docker và tạo lại container khi thuận tiện để dùng giới hạn mới.','Restart Docker and recreate containers to apply the limits.');
+ if(d.phase==='done')text=completionText(d.task);
  if(d.task==='netbird'&&d.phase==='running'&&/https?:\/\//.test(d.log))text=t('Mở chi tiết để lấy liên kết đăng nhập NetBird.','Open details for the NetBird sign-in link.');
  if(d.phase==='done'&&d.task==='netcheck'){
   const ok=d.log.includes('Container kết nối TCP và phân giải DNS IPv4 thành công')||d.log.includes('HTTPS OK')&&d.log.includes('DNS google.com OK');
   warn=!ok;text=ok?t('Container truy cập được Internet và phân giải DNS.','Container internet and DNS checks passed.'):t('Chưa xác nhận được cả Internet và DNS. Xem kết quả từng phép thử.','Internet or DNS could not be verified. Check individual results.');
  }
+ return renderJobCard(d,buttons,step,phase,text,bad,warn);
+}
+function renderJobCard(d,buttons,step,phase,text,bad,warn){
  const active=step&&Number(step[2])>0&&d.phase==='running';
  const keepOpen=!!$('#work details[open]');
- return '<div class="notice '+(bad?'bad':warn?'warning':'')+'">'+bar('<b>'+esc(taskName(d.task))+'</b><span>'+t(...(phase[d.phase]||phase.running))+'</span><div class="push"></div>'+buttons)+(text?'<div>'+esc(text)+'</div>':'')+(active?'<progress max="'+step[2]+'" value="'+step[1]+'"></progress> '+step[1]+'/'+step[2]:'')+tech(d.log,keepOpen)+'</div>';
+ const noticeClass=warn?'warning':'';
+ return '<div class="notice '+(bad?'bad':noticeClass)+'">'+bar('<b>'+esc(taskName(d.task))+'</b><span>'+t(...(phase[d.phase]||phase.running))+'</span><div class="push"></div>'+buttons)+(text?'<div>'+esc(text)+'</div>':'')+(active?'<progress max="'+step[2]+'" value="'+step[1]+'"></progress> '+step[1]+'/'+step[2]:'')+tech(d.log,keepOpen)+'</div>';
 }
 async function rpc(op,data={}){
  const body={payload:JSON.stringify({op,csrf,...data})},url='/plugin?action=a&name=pontamanager&s=rpc';
@@ -272,11 +297,11 @@ async function rpc(op,data={}){
  let requestToken=window.request_token||window.bt?.request_token||localStorage.getItem('request_token');
  if(requestToken)headers['x-http-token']=requestToken;
  let r;
- if(window.jQuery?.ajax)r=await new Promise((res,rej)=>window.jQuery.ajax({url,type:'POST',headers,data:body,timeout:96000,success:res,error:x=>rej(Error('aaPanel HTTP '+x.status))}));
+ if(window.jQuery?.ajax)r=await new Promise((res,rej)=>window.jQuery.ajax({url,type:'POST',headers,data:body,timeout:96000,success:res,error:x=>rej(new Error('aaPanel HTTP '+x.status))}));
  else {const res=await fetch(url,{method:'POST',credentials:'same-origin',headers,body:new URLSearchParams(body)});r=await res.text()}
- if(typeof r==='string')try{r=JSON.parse(r)}catch{throw Error('aaPanel response invalid. Refresh the session.')}
+ if(typeof r==='string')try{r=JSON.parse(r)}catch{throw new Error('aaPanel response invalid. Refresh the session.')}
  if(r?.data?.ok!==undefined&&r.ok===undefined)r=r.data;
- if(!r?.ok)throw Error(r?.error||r?.msg||'aaPanel API unavailable');
+ if(!r?.ok)throw new Error(r?.error||r?.msg||'aaPanel API unavailable');
  return r.data;
 }
 function chrome(){
@@ -292,10 +317,11 @@ function forwardView(d){
  let msg='';
  if(d.forwardError)msg=t('Không đọc được nftables. Kiểm tra gói nftables và quyền quản trị, sau đó tải lại.','Could not read nftables. Check installation and permissions, then refresh.');
  else if(old&&!keys.includes(old))msg=t('Chuỗi đã lưu không còn khả dụng. Kiểm tra cấu hình cũ trước khi thay đổi.','The saved chain is unavailable. Check the previous configuration first.')+' '+old;
- else if(!keys.length)msg=rows.length?t('Chỉ tìm thấy chuỗi do dịch vụ quản lý hoặc không được hỗ trợ. Để lọc cổng Docker, dùng Quy tắc cổng ở trên.','Only managed or unsupported chains were found. Use Port rules above for Docker ports.'):t('Chưa có chuỗi FORWARD của máy chủ phù hợp. Bạn vẫn có thể quản lý cổng ở trên.','No compatible host FORWARD chain. Port rules remain available above.');
+ else if(!keys.length){msg=rows.length?t('Chỉ tìm thấy chuỗi do dịch vụ quản lý hoặc không được hỗ trợ. Để lọc cổng Docker, dùng Quy tắc cổng ở trên.','Only managed or unsupported chains were found. Use Port rules above for Docker ports.'):t('Chưa có chuỗi FORWARD của máy chủ phù hợp. Bạn vẫn có thể quản lý cổng ở trên.','No compatible host FORWARD chain. Port rules remain available above.');}
  const modes=[['docker','Docker → WAN'],['open','ACCEPT']];
  if(old)modes.push(['off',t('Hoàn tác cấu hình','Restore original')]);
- const edit=msg?note(esc(msg))+btn('refresh',t('Kiểm tra lại','Refresh')):form(select('chain',t('Chuỗi','Chain'),old?[old]:keys,old)+select('fm',t('Chế độ','Mode'),modes,d.forward?.mode)+field('fwan','WAN',d.forward?.wan||d.wan))+btn('forward',t('Xem trước · thử 300s','Preview · 300s trial'));
+ const options=old?[old]:keys;
+ const edit=msg?note(esc(msg))+btn('refresh',t('Kiểm tra lại','Refresh')):form(select('chain',t('Chuỗi','Chain'),options,old)+select('fm',t('Chế độ','Mode'),modes,d.forward?.mode)+field('fwan','WAN',d.forward?.wan||d.wan))+btn('forward',t('Xem trước · thử 300s','Preview · 300s trial'));
  return box('FORWARD',list+edit+tech(d.detail));
 }
 function ipsumView(d){
@@ -318,31 +344,50 @@ function releases(u){
  (u.notes?det(t('Xem thay đổi','Release notes'),u.notes):'')+
  bar(btn('release_check',t('Kiểm tra cập nhật','Check for updates'))+(u.available?btn('install_release',t('Cập nhật lên v','Update to v')+esc(u.latest),'primary'):'')+(u.previous?btn('revert_release',t('Quay về v','Roll back to v')+esc(u.previous),'danger'):'')));
 }
-function render(d){
- switch(tab){
- case 'overview':return (d.releases?.available?note(bar(t('Có bản cập nhật v','New release v')+esc(d.releases.latest)+btn('go:settings',t('Xem bản mới','View release')))):'')+inactive(d)+box(t('Lịch bảo trì','Maintenance'),timelist(d.rows)+bar(btn('go:schedule',t('Quản lý lịch','Manage schedules'))))+box(t('Hoạt động gần đây','Recent activity'),eventList(d.events)+bar(btn('go:logs',t('Xem nhật ký','View logs'))));
- case 'docker':{
+function dockerView(d){
  let history=d.history.slice().reverse(),max=Math.max(1,...history.map(v=>Math.abs(v.before-v.after)));
  return box('Docker Engine · '+esc(d.status),table([t('Loại','Type'),t('Số lượng','Total'),t('Đang dùng','Active'),t('Dung lượng','Size'),t('Có thể thu hồi','Reclaimable')],d.df.map(x=>[x.Type,x.TotalCount,x.Active,x.Size,x.Reclaimable].map(esc)))+'<p>'+t('Ước tính của Docker cho toàn hệ thống. Dung lượng thực thu phụ thuộc lớp dữ liệu dùng chung.','Engine estimates include shared layers. Actual recovery varies.')+'</p>'+det(t('Cổng đã publish','Published ports'),d.report))+
  box(t('Dọn theo lựa chọn','Selective cleanup'),form(select('preset',t('Chế độ','Preset'),[['safe','Safe'],['standard','Standard'],['deep','Deep Clean'],['volume','Volume Clean'],['custom',t('Tùy chỉnh','Custom')]])+field('days',t('Giữ lại (ngày)','Retention (days)'),d.settings.days,'number'))+
  form(check('builder','Build cache',true)+check('image','Dangling images',true)+check('unused',t('Image không dùng','Unused images'))+check('container',t('Container đã dừng','Exited containers'))+check('network',t('Network rời','Unused networks'))+check('volume',t('Volume rời, kể cả có tên','Unused volumes, including named')))+
  '<p>'+t('Bảo vệ container theo tên trong Cài đặt. Nhãn ponta.protect=true bảo vệ từng tài nguyên. Deep Clean gồm cache build không dùng.','Protect container names in Settings. Label each protected resource ponta.protect=true. Deep Clean includes unused build cache.')+'</p>'+btn('cleanup',t('Xem trước và chọn','Preview and select'),'primary'))+
  box(t('Biến động dung lượng sau dọn','Storage changes after cleanup'),history.length?'<svg class="chart" viewBox="0 0 480 86" preserveAspectRatio="none">'+history.map((x,i)=>{let delta=x.before-x.after,h=36*Math.abs(delta)/max;return '<rect x="'+(480*i/history.length)+'" y="'+(delta>=0?42-h:43)+'" width="'+(450/history.length)+'" height="'+Math.max(1,h)+'" rx="2" fill="'+(delta>=0?'var(--a)':'var(--bad)')+'"><title>'+date(x.ts)+' '+size(delta)+'</title></rect>'}).join('')+'</svg>'+table([t('Lần chạy','Run'),t('Trước','Before'),t('Sau','After'),'Δ'],d.history.slice(0,6).map(x=>[date(x.ts),size(x.before),size(x.after),size(x.before-x.after)])):t('Chưa có dữ liệu','No samples'))+
- box(t('Giới hạn log Docker','Docker log limits')+' · '+esc(d.driver),form(field('mb','MiB',parseInt(d.rotation['max-size'])||20,'number')+field('count',t('Số file','Files'),d.rotation['max-file']||3,'number'))+'<p>'+t('Ghi daemon.json sau kiểm tra. Cần khởi động lại Docker riêng và tạo lại container.','Validates daemon.json. Restart Docker separately and recreate containers.')+'</p>'+btn('logrotate',t('Xem cấu hình','Review limits')))+box(t('Kiểm tra kết nối','Connectivity'),field('target',t('Tên container, bỏ trống để tự chọn','Container, blank for auto'))+btn('netcheck',t('Kiểm tra mạng','Test network')));}
- case 'firewall':{
+ box(t('Giới hạn log Docker','Docker log limits')+' · '+esc(d.driver),form(field('mb','MiB',Number.parseInt(d.rotation['max-size'])||20,'number')+field('count',t('Số file','Files'),d.rotation['max-file']||3,'number'))+'<p>'+t('Ghi daemon.json sau kiểm tra. Cần khởi động lại Docker riêng và tạo lại container.','Validates daemon.json. Restart Docker separately and recreate containers.')+'</p>'+btn('logrotate',t('Xem cấu hình','Review limits')))+box(t('Kiểm tra kết nối','Connectivity'),field('target',t('Tên container, bỏ trống để tự chọn','Container, blank for auto'))+btn('netcheck',t('Kiểm tra mạng','Test network')));
+}
+function firewallView(d){
  const doc=d.host?.docker, vps=doc?d.host.vps:d.host;
  const info=Object.entries({VPS:vps,Docker:doc}).map(([k,v])=>box(k+' · '+esc(v?.policy?.toUpperCase()||'—'),v?table(['Port',t('Quy tắc','Rule')],Object.entries(v.ports).map(([a,b])=>[esc(a),esc(Array.isArray(b)?b.join(', '):b)])):'—')).join('');
  return '<div class="two">'+info+'</div>'+note(t('Giữ một phiên SSH dự phòng. Khi bật lần đầu, Docker mặc định DROP. Nếu VPS DROP, mở cổng proxy ở cả hai phạm vi.','Keep a backup SSH connection. New Docker filters default to DROP. Allow proxy ports in both scopes if VPS defaults to DROP.'))+
  box(t('Quy tắc cổng','Port rules'),form(select('scope',t('Phạm vi','Scope'),[['vps','VPS'],['docker','Docker'],['both',t('Cả hai','Both')]])+select('mode',t('Hành động','Action'),[['accept',t('Cho phép','Allow')],['drop',t('Chặn','Block')],['restrict','IP / CIDR'],['delete',t('Xóa quy tắc','Delete rule')],['policy',t('Chính sách mặc định','Default policy')],['interfaces','WAN / Bridge'],['proxy','Proxy ON'],['unproxy','Proxy OFF'],['remove',t('Gỡ bộ lọc','Remove filter')]])+field('ports',t('Cổng VPS, cách nhau bằng dấu phẩy','Host ports, comma separated'))+select('proto',t('Giao thức','Protocol'),['tcp','udp','both'])+field('sources','IPv4 / IPv6 CIDR')+select('policy','Policy',['accept','drop'])+field('wan','WAN',(doc?.wan||[d.wan]).join(','))+field('bridges','Bridge',(doc?.bridges||['docker0','br-*']).join(',')))+bar(btn('firewall',t('Xem trước · thử 180s','Preview · 180s trial'),'primary')+btn('nft_install',t('Cài nftables','Install nftables')))+det('nftables / sockets',d.report))+
- forwardView(d);}
+ forwardView(d);
+}
+function netbirdState(d){
+ if(!d.installed)return t('Chưa cài','Not installed');
+ if(d.connection==='Connected')return t('Đã kết nối','Connected');
+ if(d.connection==='Disconnected')return t('Đã ngắt','Disconnected');
+ return t('Chưa rõ trạng thái','Unknown');
+}
+function netbirdView(d){
+ return box('NetBird',bar(btn('nb:install',t('Cài đặt','Install'))+btn('nb:up',t('Kết nối','Connect'),'primary')+btn('nb:down',t('Ngắt kết nối','Disconnect'),'danger'))+tag(netbirdState(d),d.connection==='Connected')+tech(d.report))+box('Exit Node',select('target',t('Chọn mạng','Network'),d.nodes.map(x=>[x.id,x.id+(x.on?' ✓':'')]),d.nodes.find(x=>x.on)?.id)+bar(btn('nb:exit',t('Thử 120s','120s trial'),'primary')+btn('nb:off',t('Tắt Exit Node','Disable Exit Node')))+det('Networks',d.networks));
+}
+function scheduleView(d){
+ return inactive(d)+box(t('Lịch hệ thống','System timers'),'<p>'+esc(d.clock)+'</p>'+timelist(d.rows)+'<p>'+t('Mốc thời gian hiển thị theo trình duyệt. Biểu thức lịch dùng giờ VPS.','Timestamps use your browser timezone. Calendar expressions use server time.')+'</p>')+d.rows.filter(x=>tasks.has(x.key)).map(x=>box(esc(x.key),field('cal'+x.key,'OnCalendar',x.cal)+bar((x.installed?['schedule','enable','disable','uninstall']:['install']).map(k=>btn('timer:'+x.key+':'+k,t(({schedule:'Đổi lịch',enable:'Bật',disable:'Tắt',uninstall:'Gỡ timer',install:'Cài timer'})[k],k),k==='uninstall'?'danger':'')).join('')))).join('');
+}
+function settingsView(d){
+ const s=d.settings;return releases(d.releases)+box('Ponta Console',bar(tag(d.attached?t('Sẵn sàng','Ready'):t('Cần kiểm tra','Check installation'),d.attached)+'<b>'+esc(d.cli)+'</b>')+inactive(d)+'<p>'+t('CLI được cài và cập nhật tự động cùng plugin.','The CLI is installed and updated automatically with the plugin.')+'</p>'+bar(btn('health',t('Kiểm tra sức khỏe','Health check'))+btn('deps',t('Cài phụ trợ','Install dependencies'))+btn('zone','Asia/Ho_Chi_Minh'))+'<p>'+esc(d.zone)+'</p>')+
+ box(t('Dọn tự động và thông báo','Automatic cleanup and alerts'),form(select('mode',t('Lịch Docker','Docker timer'),[['safe','Safe'],['standard','Standard']],s.mode)+field('days',t('Giữ tối thiểu (ngày)','Retention days'),s.days,'number')+field('protect',t('Tên container bảo vệ, cách nhau bằng dấu phẩy','Protected container names, comma separated'),s.protect)+field('disk',t('Cảnh báo ổ đĩa (%)','Disk alert (%)'),s.disk,'number')+select('mailmode','Email',[['off',t('Tắt','Off')],['error',t('Khi lỗi','Failures')],['all',t('Tất cả','All')]],s.notify)+field('email',t('Email nhận','Recipient'),s.email,'email'))+'<p>'+t('Safe chỉ dọn cache và dangling image. Standard còn xóa container đã thoát và network rời. Không tự xóa volume.','Safe cleans build cache and dangling images. Standard also deletes exited containers and unused networks. No automatic volume removal.')+'</p>'+bar(btn('settings',t('Lưu tùy chọn','Save preferences'),'primary')+btn('test',t('Gửi thử','Send test'))+tag('sendmail '+(d.mail?'✓':'—'),d.mail)))+(d.attached?'<details class="box"><summary>'+t('Tùy chọn khi gỡ plugin','Uninstall options')+'</summary><p>'+t('Mặc định giữ CLI và lịch. Chỉ dùng nút dưới nếu muốn gỡ chúng trước khi xóa plugin trong aaPanel.','The CLI and timers are kept by default. Use this only before uninstalling from aaPanel.')+'</p>'+btn('remove_cli',t('Gỡ CLI và lịch bảo trì','Remove CLI and timers'),'danger')+'</details>':'');
+}
+function render(d){
+ switch(tab){
+ case 'overview':return (d.releases?.available?note(bar(t('Có bản cập nhật v','New release v')+esc(d.releases.latest)+btn('go:settings',t('Xem bản mới','View release')))):'')+inactive(d)+box(t('Lịch bảo trì','Maintenance'),timelist(d.rows)+bar(btn('go:schedule',t('Quản lý lịch','Manage schedules'))))+box(t('Hoạt động gần đây','Recent activity'),eventList(d.events)+bar(btn('go:logs',t('Xem nhật ký','View logs'))));
+ case 'docker':return dockerView(d);
+ case 'firewall':return firewallView(d);
  case 'ipsum':return ipsumView(d)+box(t('Tìm trong blacklist','Search blacklist'),bar(field('query','IPv4')+btn('query',t('Tìm','Search')))+(d.matches.length?table(['IPv4'],d.matches.map(v=>[esc(v)])):''))+box(t('Lượt chặn gần nhất','Recent drops'),tech(d.logs)||t('Chưa ghi nhận lượt chặn','No logged drops'));
  case 'cloudflare':return box('Cloudflare Real IP · Nginx',bar(tag(d.count+' CIDR')+'<small>'+date(d.updated)+'</small>')+'<p>'+esc(d.path)+'</p>'+tag(d.check.includes('⚠')?t('Kiểm tra lại Nginx','Check Nginx'):t('Nginx sẵn sàng','Nginx ready'),!d.check.includes('⚠'))+tech(d.check)+btn('cloudflare',t('Cập nhật và kiểm tra Nginx','Update and check Nginx'),'primary'))+box(t('Cấu hình hiện tại','Current configuration'),tech(d.config)||t('Chưa có cấu hình','No configuration'));
- case 'netbird':return box('NetBird',bar(btn('nb:install',t('Cài đặt','Install'))+btn('nb:up',t('Kết nối','Connect'),'primary')+btn('nb:down',t('Ngắt kết nối','Disconnect'),'danger'))+tag(!d.installed?t('Chưa cài','Not installed'):d.connection==='Connected'?t('Đã kết nối','Connected'):d.connection==='Disconnected'?t('Đã ngắt','Disconnected'):t('Chưa rõ trạng thái','Unknown'),d.connection==='Connected')+tech(d.report))+box('Exit Node',select('target',t('Chọn mạng','Network'),d.nodes.map(x=>[x.id,x.id+(x.on?' ✓':'')]),d.nodes.find(x=>x.on)?.id)+bar(btn('nb:exit',t('Thử 120s','120s trial'),'primary')+btn('nb:off',t('Tắt Exit Node','Disable Exit Node')))+det('Networks',d.networks));
- case 'schedule':return inactive(d)+box(t('Lịch hệ thống','System timers'),'<p>'+esc(d.clock)+'</p>'+timelist(d.rows)+'<p>'+t('Mốc thời gian hiển thị theo trình duyệt. Biểu thức lịch dùng giờ VPS.','Timestamps use your browser timezone. Calendar expressions use server time.')+'</p>')+d.rows.filter(x=>tasks.includes(x.key)).map(x=>box(esc(x.key),field('cal'+x.key,'OnCalendar',x.cal)+bar((x.installed?['schedule','enable','disable','uninstall']:['install']).map(k=>btn('timer:'+x.key+':'+k,t(({schedule:'Đổi lịch',enable:'Bật',disable:'Tắt',uninstall:'Gỡ timer',install:'Cài timer'})[k],k),k==='uninstall'?'danger':'')).join('')))).join('');
+ case 'netbird':return netbirdView(d);
+ case 'schedule':return scheduleView(d);
  case 'logs':return box(t('Theo dõi log','Live log'),bar(select('key',t('Dịch vụ','Service'),[['docker','Docker'],['ipsum','IPsum'],['cloudflare','Cloudflare']],logKey)+btn('live',live?t('Tạm dừng','Pause'):t('Tiếp tục','Resume')))+'<pre id="tail">'+esc(d.log||'—')+'</pre>')+box(t('Lịch sử và thông báo','History and alerts'),'<div id="events">'+eventList(d.events.slice(0,100))+'</div>');
  case 'backup':return box(t('Bản sao cục bộ','Local snapshots'),'<p>'+t('Lưu tùy chọn, lịch đã quản lý và cấu hình firewall. Không bao gồm dữ liệu ứng dụng, khóa NetBird hoặc volume.','Saves preferences, managed schedules and firewall configuration. Excludes app data, NetBird keys and volumes.')+'</p>'+btn('backup',t('Tạo bản sao','Create backup'),'primary'))+box(t('Phục hồi từng phần','Selective restore'),select('section',t('Thành phần','Component'),[['settings',t('Tùy chọn','Preferences')],['schedules',t('Lịch đã cài','Installed schedules')],['host','VPS + Docker'],['forward','FORWARD']])+table([t('Thời gian','Time'),'ID','Size',''],d.map(x=>[date(x.ts),esc(x.id.slice(0,8)),size(x.size),btn('restore:'+x.id,t('Xem và khôi phục','Review restore'))])));
- case 'settings':{let s=d.settings;return releases(d.releases)+box('Ponta Console',bar(tag(d.attached?t('Sẵn sàng','Ready'):t('Cần kiểm tra','Check installation'),d.attached)+'<b>'+esc(d.cli)+'</b>')+inactive(d)+'<p>'+t('CLI được cài và cập nhật tự động cùng plugin.','The CLI is installed and updated automatically with the plugin.')+'</p>'+bar(btn('health',t('Kiểm tra sức khỏe','Health check'))+btn('deps',t('Cài phụ trợ','Install dependencies'))+btn('zone','Asia/Ho_Chi_Minh'))+'<p>'+esc(d.zone)+'</p>')+
- box(t('Dọn tự động và thông báo','Automatic cleanup and alerts'),form(select('mode',t('Lịch Docker','Docker timer'),[['safe','Safe'],['standard','Standard']],s.mode)+field('days',t('Giữ tối thiểu (ngày)','Retention days'),s.days,'number')+field('protect',t('Tên container bảo vệ, cách nhau bằng dấu phẩy','Protected container names, comma separated'),s.protect)+field('disk',t('Cảnh báo ổ đĩa (%)','Disk alert (%)'),s.disk,'number')+select('mailmode','Email',[['off',t('Tắt','Off')],['error',t('Khi lỗi','Failures')],['all',t('Tất cả','All')]],s.notify)+field('email',t('Email nhận','Recipient'),s.email,'email'))+'<p>'+t('Safe chỉ dọn cache và dangling image. Standard còn xóa container đã thoát và network rời. Không tự xóa volume.','Safe cleans build cache and dangling images. Standard also deletes exited containers and unused networks. No automatic volume removal.')+'</p>'+bar(btn('settings',t('Lưu tùy chọn','Save preferences'),'primary')+btn('test',t('Gửi thử','Send test'))+tag('sendmail '+(d.mail?'✓':'—'),d.mail)))+(d.attached?'<details class="box"><summary>'+t('Tùy chọn khi gỡ plugin','Uninstall options')+'</summary><p>'+t('Mặc định giữ CLI và lịch. Chỉ dùng nút dưới nếu muốn gỡ chúng trước khi xóa plugin trong aaPanel.','The CLI and timers are kept by default. Use this only before uninstalling from aaPanel.')+'</p>'+btn('remove_cli',t('Gỡ CLI và lịch bảo trì','Remove CLI and timers'),'danger')+'</details>':'');}
+ case 'settings':return settingsView(d);
  }
 }
 function args(id){
@@ -382,7 +427,8 @@ function risk(key){
 let previousButton=null,openerButton=null;
 function showSheet(title,content,confirm=false,danger=false,wide=false){
  previousButton=openerButton;
- dialog.innerHTML='<div class="sheet'+(wide?' wide':'')+'" role="dialog" aria-modal="true" aria-labelledby="sheet-title"><div class="caption"><h2 id="sheet-title">'+esc(title)+'</h2><button type="button" data-act="cancel" aria-label="'+t('Đóng','Close')+'">×</button></div><div class="content">'+content+'<div role="alert" id="warn"></div></div><footer>'+btn('cancel',confirm?t('Hủy','Cancel'):t('Đóng','Close'))+(confirm?btn('run',t('Xác nhận','Confirm'),danger?'delete':'primary'):'')+'</footer></div>';
+ const confirmClass=danger?'delete':'primary';
+ dialog.innerHTML='<div class="sheet'+(wide?' wide':'')+'" role="dialog" aria-modal="true" aria-labelledby="sheet-title"><div class="caption"><h2 id="sheet-title">'+esc(title)+'</h2><button type="button" data-act="cancel" aria-label="'+t('Đóng','Close')+'">×</button></div><div class="content">'+content+'<div role="alert" id="warn"></div></div><footer>'+btn('cancel',confirm?t('Hủy','Cancel'):t('Đóng','Close'))+(confirm?btn('run',t('Xác nhận','Confirm'),confirmClass):'')+'</footer></div>';
  $('section').inert=true;$('aside').inert=true;
  $('#dialog footer button').focus({preventScroll:true});
 }
@@ -419,18 +465,46 @@ async function load(extra={}){
  if($('#tail'))$('#tail').scrollTop=$('#tail').scrollHeight;
  }catch(e){if(stamp===seq){main.innerHTML=box('Ponta Manager',bar(btn('refresh',t('Thử lại','Retry'))));error(e)}}
 }
+function jobButtons(ended,phase){
+ if(ended)return btn('closejob','✕');
+ return phase==='trial'?btn('undo',t('Hoàn tác','Undo'),'danger')+btn('keep',t('Giữ thay đổi','Keep changes'),'primary'):'';
+}
 async function poll(){
- if(reading||!csrf||!host.isConnected)return;reading=true;
+ if(reading||!csrf||!host.isConnected)return;
+ reading=true;
  try{const d=await rpc('poll',{id:job});if(!d.id||d.id===lastDone||job&&job!==d.id)return;
  job=d.id;jobState=d.phase;
  const ended=['done','error','rolledback'].includes(d.phase);
- let buttons=ended?btn('closejob','✕'):d.phase==='trial'?btn('undo',t('Hoàn tác','Undo'),'danger')+btn('keep',t('Giữ thay đổi','Keep changes'),'primary'):'';
+ const buttons=jobButtons(ended,d.phase);
  const step=[...d.log.matchAll(/\[(\d+)\/(\d+)\]/g)].pop();
  work.className=d.phase==='trial'?'wait':'';
  work.innerHTML=jobCard(d,buttons,step);
  const out=$('#work details[open] pre');if(out&&!ended)out.scrollTop=out.scrollHeight;
  if(ended){lastDone=d.id;job='';jobState='';if(!dialog.innerHTML)await load()}
  }catch(e){error(e)}finally{reading=false}
+}
+async function dispatchAction(id){
+ if(id.startsWith('nav:')||id.startsWith('go:')){tab=id.split(':')[1];await load()}
+ else if(id==='lang'){lang=lang==='vi'?'en':'vi';localStorage.setItem('ponta-lang',lang);await load()}
+ else if(id==='refresh')await load();
+ else if(id==='live'){live=!live;await load()}
+ else if(id==='query')await load({query:val('query')});
+ else if(id==='release_check'){await rpc('release_check');await load()}
+ else if(id==='health'){
+ const r=(await rpc('page',{tab:'health'})).report;
+ showSheet(t('Kiểm tra sức khỏe','Health check'),note(r.includes('⚠')?t('Có mục cần kiểm tra.','Review the issues below.'):t('Đã kiểm tra các tác vụ được cài đặt.','Installed tasks checked.'))+tech(r))}
+ else if(id==='keep'||id==='undo'){await rpc('decision',{id:job,choice:id});work.innerHTML=note(t('Đang xử lý…','Applying…'))}
+ else await taskAction(id);
+}
+async function taskAction(id){
+ if(id==='run'){
+    if(!pending)return;
+    const chosen=(pending.plan.candidates||[]).map((_,i)=>i).filter(i=>$('#pick'+i)?.checked);
+    const result=await rpc('start',{id:pending.key,confirmed:true,chosen});job=result.id;jobState='queued';closeSheet();work.innerHTML=note(t('Đang chạy…','Running…'));await poll()
+ }else{
+    if(jobState)throw new Error(t('Chờ tác vụ đang chạy kết thúc.','Wait for the current operation.'));
+    await preview(args(id))
+ }
 }
 root.addEventListener('click',async e=>{
  const b=e.target.closest('button[data-act]');if(!b||busy)return;
@@ -442,24 +516,7 @@ root.addEventListener('click',async e=>{
  if(!dialog.contains(b))openerButton=b;
  busy=true;b.disabled=true;
  try{
- if(id.startsWith('nav:')||id.startsWith('go:')){tab=id.split(':')[1];await load()}
- else if(id==='lang'){lang=lang==='vi'?'en':'vi';localStorage.setItem('ponta-lang',lang);await load()}
- else if(id==='refresh')await load();
- else if(id==='live'){live=!live;await load()}
- else if(id==='query')await load({query:val('query')});
- else if(id==='release_check'){await rpc('release_check');await load()}
- else if(id==='health'){
- const r=(await rpc('page',{tab:'health'})).report;
- showSheet(t('Kiểm tra sức khỏe','Health check'),note(r.includes('⚠')?t('Có mục cần kiểm tra.','Review the issues below.'):t('Đã kiểm tra các tác vụ được cài đặt.','Installed tasks checked.'))+tech(r))}
- else if(id==='keep'||id==='undo'){await rpc('decision',{id:job,choice:id});work.innerHTML=note(t('Đang xử lý…','Applying…'))}
- else if(id==='run'){
-    if(!pending)return;
-    const chosen=(pending.plan.candidates||[]).map((_,i)=>i).filter(i=>$('#pick'+i)?.checked);
-    const result=await rpc('start',{id:pending.key,confirmed:true,chosen});job=result.id;jobState='queued';closeSheet();work.innerHTML=note(t('Đang chạy…','Running…'));await poll()
- }else{
-    if(jobState)throw Error(t('Chờ tác vụ đang chạy kết thúc.','Wait for the current operation.'));
-    await preview(args(id))
- }
+ await dispatchAction(id);
  }catch(e){if($('#warn')){$('#warn').innerHTML=failure(e);$('#warn').scrollIntoView({block:'nearest'})}else error(e)}finally{busy=false;b.disabled=false}
 });
 root.addEventListener('change',e=>{
@@ -477,8 +534,8 @@ const popup=host.closest('.layui-layer'),body=host.closest('.layui-layer-content
 const embedded=popup&&body&&body.closest('.layui-layer')===popup;
 const resize=new ResizeObserver(entries=>{pm.style.gridTemplateColumns=entries[0].contentRect.width<=820?'56px minmax(0,1fr)':'168px minmax(0,1fr)'});
 resize.observe(pm);
-let disposeFrame=()=>{};
-if(embedded){
+function setupFrame(){
+ if(!embedded)return ()=>{};
  const abort=new AbortController(),opt={signal:abort.signal};
  const grip=$('.grip'),header=$('header'),title=popup.querySelector('.layui-layer-title');
  pm.classList.add('framed');
@@ -503,7 +560,7 @@ if(embedded){
   const height=Math.max(0,popup.clientHeight-other);
   if(body.style.height!==px(height))body.style.height=px(height);
   const style=getComputedStyle(body);
-  const free=height-parseFloat(style.paddingTop)-parseFloat(style.paddingBottom);
+  const free=height-Number.parseFloat(style.paddingTop)-Number.parseFloat(style.paddingBottom);
   host.style.height=px(Math.max(0,free));
  }
  Object.assign(popup.style,{boxSizing:'border-box',bottom:'auto',right:'auto'});
@@ -518,8 +575,8 @@ if(embedded){
   const [vw,vh]=screenSize();
   const r=popup.getBoundingClientRect(),css=getComputedStyle(popup);
   const dx=(vw-r.width)/2-r.left,dy=(vh-r.height)/2-r.top;
-  if(Math.abs(dx)>.6)popup.style.left=px((parseFloat(css.left)||0)+dx);
-  if(Math.abs(dy)>.6)popup.style.top=px((parseFloat(css.top)||0)+dy);
+  if(Math.abs(dx)>.6)popup.style.left=px((Number.parseFloat(css.left)||0)+dx);
+  if(Math.abs(dy)>.6)popup.style.top=px((Number.parseFloat(css.top)||0)+dy);
  }
  function scheduleCenter(){
   if(!centered||frame)return;
@@ -562,8 +619,9 @@ if(embedded){
   manual();
   const [vw]=screenSize(),[,y,w,h]=bounds();place(vw-w,y,w,h);
  },opt);
- disposeFrame=()=>{abort.abort();watch.disconnect();changes.disconnect();cancelAnimationFrame(frame)};
+ return ()=>{abort.abort();watch.disconnect();changes.disconnect();cancelAnimationFrame(frame)};
 }
+const disposeFrame=setupFrame();
 let cycle=0;
 const loop=setInterval(async()=>{
  if(!host.isConnected){clearInterval(loop);resize.disconnect();disposeFrame();return}
@@ -572,7 +630,8 @@ const loop=setInterval(async()=>{
  if(job||cycle%6===0)await poll();
  if(tab==='logs'&&live&&cycle%3===0&&$('#tail')&&!busy){
   try{let k=logKey,d=await rpc('page',{tab:'logs',key:k});if(tab!=='logs'||k!==logKey||!$('#tail'))return;
-    const elem=$('#tail'),end=elem.scrollHeight-elem.scrollTop-elem.clientHeight<20;elem.textContent=d.log||'—';if(end)elem.scrollTop=elem.scrollHeight;$('#events').innerHTML=eventList(d.events.slice(0,100))
+    const elem=$('#tail'),end=elem.scrollHeight-elem.scrollTop-elem.clientHeight<20;elem.textContent=d.log||'—';if(end){elem.scrollTop=elem.scrollHeight}
+    $('#events').innerHTML=eventList(d.events.slice(0,100))
   }catch(e){error(e)}
  }
 },1500);

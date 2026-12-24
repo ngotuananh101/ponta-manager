@@ -57,13 +57,15 @@ class ReleaseTests(unittest.TestCase):
    self.assertFalse(u.PREVIOUS.exists())
  def test_failed_healthcheck(self):
   before=u.snapshot()
-  with patch.object(u,'smoke',side_effect=c.Error('failed')),self.assertRaises(c.Error):u.deploy(self.build(),self.target)
+  blob=self.build()
+  with patch.object(u,'smoke',side_effect=c.Error('failed')),self.assertRaisesRegex(c.Error,'failed'):u.deploy(blob,self.target)
   self.assertEqual(u.unpack(before),u.unpack(u.snapshot()))
   self.assertFalse(u.PREVIOUS.exists())
   self.assertEqual(c.APP.read_bytes(),(self.panel/'lib/ponta_console.py').read_bytes())
  def test_pending(self):
   c.TRIAL.touch()
-  with self.assertRaisesRegex(c.Error,'Trial in progress'):u.deploy(self.build(),self.target)
+  blob=self.build()
+  with self.assertRaisesRegex(c.Error,'Trial in progress'):u.deploy(blob,self.target)
  def test_format(self):
   for v in ['1.2','v1.2.3','../1.5.3','1.0.00','1.5.1-rc.0']:
    with self.assertRaises(c.Error):u.version(v)
@@ -73,4 +75,5 @@ class ReleaseTests(unittest.TestCase):
  def test_archive(self):
   buf=io.BytesIO()
   with zipfile.ZipFile(buf,'w') as z:z.writestr('../unexpected','test')
-  with self.assertRaises(c.Error):u.unpack(buf.getvalue())
+  payload=buf.getvalue()
+  with self.assertRaises(c.Error):u.unpack(payload)
