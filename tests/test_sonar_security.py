@@ -31,6 +31,13 @@ class SecurityTests(unittest.TestCase):
                     self.fail("Unsafe lock acquired")
         self.assertEqual(target.read_text(), "unchanged")
 
+    def test_lock_requires_private_directory(self):
+        self.directory.chmod(0o755)
+        with self.assertRaises(p.Error):
+            with p.lock("unsafe-directory"):
+                self.fail("Insecure directory accepted")
+        self.assertFalse((self.directory / "unsafe-directory.lock").exists())
+
     def test_lock_preserves_name_and_exclusion(self):
         with p.lock("safe"):
             self.assertTrue((self.directory / "safe.lock").is_file())

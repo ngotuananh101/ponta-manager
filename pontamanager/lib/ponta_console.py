@@ -116,7 +116,7 @@ for key in list(ENV):
     if key.startswith(("DOCKER_", "PYTHON", "NB_", "WT_")) or key in ("SYSTEMD_HOST", "SYSTEMD_MACHINE"):
         ENV.pop(key)
 JOBLOG = None
-LOCK_DIR = Path("/run/lock")
+LOCK_DIR = Path("/run/ponta-console-locks")
 INTERACTIVE = False
 MENU_ACTIVE = False
 
@@ -210,13 +210,14 @@ def put(path, value, mode=0o644):
 
 @contextlib.contextmanager
 def lock(name, wait=False):
-    # Keep the shared legacy lock names, but never trust entries in /run/lock.
+    # A private runtime directory prevents other users from pre-creating lock entries.
     require(re.fullmatch(r"[A-Za-z0-9_-]+", name) is not None, "Tên khóa không hợp lệ.")
+    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
     directory = os.open(LOCK_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         owner = os.geteuid()
         info = os.fstat(directory)
-        require(info.st_uid == owner and (not info.st_mode & 0o022 or info.st_mode & stat.S_ISVTX),
+        require(info.st_uid == owner and not info.st_mode & 0o077,
                 "Thư mục khóa không an toàn.")
         fd = os.open(name + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
                      0o600, dir_fd=directory)
