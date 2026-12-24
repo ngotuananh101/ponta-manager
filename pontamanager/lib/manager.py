@@ -510,6 +510,11 @@ def _trial_decision(prompt, folder, progress, nb_end, undone):
     undone[0]=True
     return ''
 
+def _worker_error(op, exc, progress):
+    say('✕',exc)
+    pm_audit(op,False,str(exc) if op!='netbird' else 'NetBird error')
+    progress('error')
+
 def worker(key):
     folder=RUNTIME/token(key)
     status=folder/'state'
@@ -545,10 +550,11 @@ def worker(key):
                 pm_audit(op,True,'Rollback' if undone[0] else 'OK')
                 say('↶ Rollback' if undone[0] else '✓ OK')
                 progress('rolledback' if undone[0] else 'done')
-        except (Exception,SystemExit,KeyboardInterrupt,GeneratorExit) as exc:
-            say('✕',exc)
-            pm_audit(op,False,str(exc) if op!='netbird' else 'NetBird error')
-            progress('error')
+        except Exception as exc:
+            _worker_error(op, exc, progress)
+        except BaseException as exc:
+            _worker_error(op, exc, progress)
+            raise
         finally:
             (folder/'request').unlink(missing_ok=True)
 

@@ -1807,6 +1807,15 @@ def recent_start(t):
     return 0
 
 
+def parse_timer_properties(block):
+    props = {}
+    for line in block.splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            props[key] = value
+    return props
+
+
 def read_missing_timer_times(missing, result):
     raw = run(
         *SYS,
@@ -1826,7 +1835,7 @@ def read_missing_timer_times(missing, result):
         timeout=5,
     )
     for block in re.split(r"\n\s*\n", raw):
-        props = {key: value for key, value in (line.split("=", 1) for line in block.splitlines() if "=" in line)}
+        props = parse_timer_properties(block)
         unit = props.get("Id")
         if unit not in missing:
             continue
