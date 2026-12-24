@@ -16,6 +16,10 @@ Phiên bản này không dùng chữ ký riêng hoặc token GitHub trên VPS. T
 
 Sau khi nâng cấp qua giao diện, có thể quay lại một phiên bản trước. Mã và CLI được phục hồi cùng nhau. Cấu hình được giữ nguyên. Khi kiểm tra sau cài thất bại, trình cập nhật thử khôi phục mã đã sao lưu. Tải lại aaPanel để nhận giao diện mới.
 
+### Chuyển từ phiên bản dùng thư mục khóa chung
+
+Mã mới đặt khóa CLI và plugin trong `/run/ponta-console-locks` (chỉ tài khoản chạy dịch vụ được truy cập; trên VPS phải là root). Khi nâng cấp hoặc quay lui qua ranh giới này, hai phiên bản không chia sẻ khóa. Cần một cửa sổ bảo trì: kết thúc các lần thử firewall/NetBird, tạm dừng các lịch bảo trì và thao tác cập nhật tự động, chờ các tác vụ đang chạy hoàn tất, đóng các phiên CLI cũ, rồi cập nhật đồng thời plugin và CLI. Sau khi kiểm tra thành công, bật lại các lịch đã tạm dừng. Không chạy song song CLI hoặc script bảo trì cũ với bản mới. Trước khi phát hành bản chuyển đổi, kiểm thử quy trình nâng cấp và quay lui trên VPS thử nghiệm.
+
 ## Phát triển và phát hành
 
 Cần Linux, Bash, Python 3.10+, pexpect, systemd-analyze và Node.js. Chạy từ thư mục gốc dưới tài khoản thường.

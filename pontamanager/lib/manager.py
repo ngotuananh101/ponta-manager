@@ -226,8 +226,7 @@ def removal_plan():
     for key,base in c.JOBS.items():
         timer=c.UNIT/(base+'.timer')
         if not timer.exists():continue
-        files=c.unit_files(key,c.calendar(key),False)
-        c.check_units(files)
+        c.check_units(c.unit_paths(key))
         require(c.EXEC+' _scheduled '+key in read(c.UNIT/(base+'.service')),'Unmanaged scheduler: '+key)
         schedules[key]=c.calendar(key)
     require('ipsum' in schedules or not any(p.exists() for p in

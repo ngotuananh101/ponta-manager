@@ -95,7 +95,6 @@ LOG = dict(
     ipsum=Path("/var/log/ipsum-nft/ipsum.log"),
     cloudflare=Path("/var/log/cf_realip.log"),
 )
-ROT = dict(docker="ponta-maintenance-docker", ipsum="ipsum-nft", cloudflare="ponta-maintenance-cloudflare")
 REST = "ipsum-nft-restore"
 HOOK = UNIT / "nftables.service.d/90-ipsum-restore.conf"
 FW = Path("/etc/ponta-console/forward.json")
@@ -117,6 +116,7 @@ for key in list(ENV):
     if key.startswith(("DOCKER_", "PYTHON", "NB_", "WT_")) or key in ("SYSTEMD_HOST", "SYSTEMD_MACHINE"):
         ENV.pop(key)
 JOBLOG = None
+LOCK_DIR = Path("/run/ponta-console-locks")
 INTERACTIVE = False
 MENU_ACTIVE = False
 
@@ -210,8 +210,23 @@ def put(path, value, mode=0o644):
 
 @contextlib.contextmanager
 def lock(name, wait=False):
-    fd = os.open("/run/lock/" + name + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    # A private runtime directory prevents other users from pre-creating lock entries.
+    require(re.fullmatch(r"[A-Za-z0-9_-]+", name) is not None, "Tên khóa không hợp lệ.")
+    LOCK_DIR.mkdir(mode=0o700, exist_ok=True)
+    directory = os.open(LOCK_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        owner = os.geteuid()
+        info = os.fstat(directory)
+        require(info.st_uid == owner and not info.st_mode & 0o077,
+                "Thư mục khóa không an toàn.")
+        fd = os.open(name + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     0o600, dir_fd=directory)
+    finally:
+        os.close(directory)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == owner and info.st_nlink == 1
+                and not info.st_mode & 0o022, "File khóa không an toàn.")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError:
@@ -541,11 +556,38 @@ def job(t, mode="default", dry=False, *, level=None):
 
 
 def selected(t):
-    return list(JOBS) if t == "all" else [t]
+    if t == "all":
+        return list(JOBS)
+    if t == "docker":
+        return ["docker"]
+    if t == "ipsum":
+        return ["ipsum"]
+    if t == "cloudflare":
+        return ["cloudflare"]
+    raise Error("Tác vụ không hợp lệ.")
+
+
+def job_base(t):
+    # Return trusted names, not text read from an HTTP request or a calendar file.
+    if t == "docker":
+        return "ponta-docker-clean"
+    if t == "ipsum":
+        return "ipsum-nft"
+    if t == "cloudflare":
+        return "ponta-cloudflare-realip"
+    raise Error("Tác vụ không hợp lệ.")
+
+
+def unit_paths(t):
+    base = job_base(t)
+    paths = [UNIT / (base + ".service"), UNIT / (base + ".timer")]
+    if t == "ipsum":
+        paths.extend((UNIT / (REST + ".service"), UNIT / (REST + ".timer"), HOOK))
+    return paths
 
 
 def calendar(t):
-    p = UNIT / (JOBS[t] + ".timer")
+    p = UNIT / (job_base(t) + ".timer")
     if not p.exists():
         return CAL[t]
     lines = re.findall(r"^OnCalendar=(.+)$", read(p), re.M)
@@ -559,7 +601,7 @@ def validate_calendar(s):
 
 
 def unit_files(t, cal, hook):
-    base = JOBS[t]
+    base = job_base(t)
     dep = (
         "After=docker.service"
         if t == "docker"
@@ -651,8 +693,18 @@ def prerequisite(t):
     return "Nginx OK"
 
 
+def rotation_path(t):
+    if t == "docker":
+        return Path("/etc/logrotate.d/ponta-maintenance-docker")
+    if t == "ipsum":
+        return Path("/etc/logrotate.d/ipsum-nft")
+    if t == "cloudflare":
+        return Path("/etc/logrotate.d/ponta-maintenance-cloudflare")
+    raise Error("Tác vụ không hợp lệ.")
+
+
 def rotation(t):
-    p = Path("/etc/logrotate.d") / ROT[t]
+    p = rotation_path(t)
     for q in p.parent.glob("*"):
         if q != p and q.is_file() and str(LOG[t]) in read(q):
             require(not p.exists(), f"Trùng logrotate: {p}, {q}")
@@ -678,36 +730,46 @@ def configure(action, t, cal=None):
     with lock("ponta-maintenance-manager"):
         run(*SYS, "show", "-p", "Version", "--value")
         changes = {}
+        targets = []
         desired = {}
         for k in selected(t):
-            timer = JOBS[k] + ".timer"
+            timer = job_base(k) + ".timer"
             exists = (UNIT / timer).exists()
             if action == "uninstall" and not exists:
                 say("Bỏ qua", k)
                 continue
             require(exists or action == "install", SCHEDULE_LABELS[k] + " chưa được cấu hình.")
-            files = unit_files(k, calendar(k), native())
-            check_units(files)
+            paths = unit_paths(k)
+            check_units(paths)
             if action == "install":
                 say(k, prerequisite(k))
-                validate_calendar(calendar(k))
+                current_calendar = calendar(k)
+                validate_calendar(current_calendar)
+                files = unit_files(k, current_calendar, native())
                 files.update(rotation(k))
-                check_units(files)
-                for p in files:
+                rot = rotation_path(k)
+                if rot in files:
+                    paths.append(rot)
+                check_units(paths)
+                for p in paths:
                     if p.suffix == ".timer":
                         desired[p.name] = (enabled(p.name), active(p.name)) if p.exists() else (True, True)
-                changes.update(files)
+                for p in paths:
+                    targets.append(p)
+                    changes[p] = files[p]
             elif action == "uninstall":
-                for p in files:
+                for p in paths:
                     if p.exists():
+                        targets.append(p)
                         changes[p] = None
                         if p.suffix == ".timer":
                             desired[p.name] = (False, False)
             else:
-                require((UNIT / (JOBS[k] + ".service")).exists(), "Thiếu service " + k)
+                require((UNIT / (job_base(k) + ".service")).exists(), "Thiếu service " + k)
                 if action == "schedule":
                     validate_calendar(cal)
                     p = UNIT / timer
+                    targets.append(p)
                     changes[p] = re.sub(
                         r"^OnCalendar=.*$", lambda m: "OnCalendar=" + cal, read(p), flags=re.M
                     )
@@ -718,16 +780,16 @@ def configure(action, t, cal=None):
             return
         if action == "install":
             install_app()
-        with transaction(changes, desired):
+        with transaction(targets, desired):
             if action == "uninstall":
                 for u in desired:
                     run(*SYS, "disable", "--now", u)
-                check_units(changes)
-            for p, v in changes.items():
-                put(p, v)
+                check_units(targets)
+            for p in targets:
+                put(p, changes[p])
             if action in ("schedule", "install"):
                 run(
-                    "systemd-analyze", "verify", *[p for p in changes if p.suffix in (".timer", ".service")]
+                    "systemd-analyze", "verify", *[p for p in targets if p.suffix in (".timer", ".service")]
                 )
             if action == "install":
                 run("logrotate", "-d", "/etc/logrotate.conf")
@@ -1242,7 +1304,7 @@ for addr in sys.argv[1:]:
 
 def probe(path, *prefix):
     servers = re.findall(r"(?m)^\s*nameserver\s+([0-9.]+)\s*$", read(path))[:3]
-    say(run(*prefix, "ip", "-4", "route", "get", "1.1.1.1", check=False) or "Không đọc được route.")
+    say(run(*prefix, "ip", "-4", "route", "show", "default", check=False) or "Không đọc được route.")
     report = run(*prefix, "/usr/bin/python3", "-I", "-c", PROBE, *servers, timeout=18)
     say(report)
     lines = report.splitlines()
