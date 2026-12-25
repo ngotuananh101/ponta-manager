@@ -87,7 +87,11 @@ uninstall|remove)
     if [ ! -L "$lib" ] && [ -f "$lib/.ponta" ]; then
         for unit in /etc/systemd/system/pontamanager-check.timer /etc/systemd/system/pontamanager-check.service; do
             if [ -f "$unit" ] && [ ! -L "$unit" ] && [ "$(head -n1 "$unit")" = '# Managed by Ponta Manager updater' ]; then
-                case "$unit" in *.timer) systemctl disable --now pontamanager-check.timer || true;; esac
+                case "$unit" in
+                    *.timer) systemctl disable --now pontamanager-check.timer || true;;
+                    *.service) : ;; # Removed below, after disabling the timer.
+                    *) echo "Unexpected unit: $unit" >&2; exit 1;;
+                esac
                 rm -f "$unit"
             fi
         done

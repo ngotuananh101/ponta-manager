@@ -153,7 +153,8 @@ class V3(unittest.TestCase):
     p.nb_arm.assert_not_called()
  def test_unsafe(self):
     for bad in ('all','ALL','--help','-a','bad\x1b[2Xxx','a\tb',''):
-        with self.assertRaises(p.Error):p.nb_parse(self.raw().replace('Ponta Home',bad))
+        raw=self.raw().replace('Ponta Home',bad)
+        with self.assertRaises(p.Error):p.nb_parse(raw)
     for raw in ('',self.raw()+self.raw(),self.raw().replace('Selected','?'),self.raw().replace('0.0.0.0/0','0.0.0.0/0, 172.23.0.0/16')):
         with self.assertRaises(p.Error):p.nb_parse(raw)
  def test_width(self):

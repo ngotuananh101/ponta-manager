@@ -55,11 +55,15 @@ class Tests(u.TestCase):
     path=p.UNIT/'saved'
     path.write_text("old")
     with patch.object(p,'run'):
-        with self.assertRaises(RuntimeError):
+        class RollbackRequested(RuntimeError):
+            pass
+        def change_then_fail():
             with p.transaction([path,p.FW]):
                 p.put(path,"new")
                 p.put(p.FW,"add")
-                raise RuntimeError()
+                raise RollbackRequested()
+        with self.assertRaises(RollbackRequested):
+            change_then_fail()
     self.assertEqual(path.read_text(),'old')
     self.assertFalse(p.FW.exists())
  def test_cf(self):
@@ -126,7 +130,9 @@ class Tests(u.TestCase):
     self.assertNotIn("add rule",nf.call_args.args[0])
  def test_pty(self):
     import pexpect
-    os.environ['TERM']='xterm-256color'
+    term=patch.dict(os.environ, {'TERM':'xterm-256color'})
+    term.start()
+    self.addCleanup(term.stop)
     c=pexpect.spawn('/usr/bin/python3',['-I','ponta_console.py'],encoding="utf-8",timeout=3,dimensions=(24,80))
     log=io.StringIO()
     c.logfile=log

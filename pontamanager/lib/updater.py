@@ -11,7 +11,9 @@ PANEL=Path('/www/server/panel/plugin/pontamanager')
 LIB=Path('/usr/local/lib/pontamanager')
 CACHE=c.PM_HOME/'release.json'
 PREVIOUS=c.PM_HOME/'previous.zip'
-NAMES=('info.json','index.html','icon.png','install.sh','README.md','pontamanager_main.py',
+INFO_JSON='info.json'
+ARCHIVE_PREFIX='pontamanager/'
+NAMES=(INFO_JSON,'index.html','icon.png','install.sh','README.md','pontamanager_main.py',
        'lib/manager.py','lib/ponta_console.py','lib/updater.py')
 ASSETS=('pontamanager.zip','SHA256SUMS')
 LIMIT=4*1024*1024
@@ -54,11 +56,11 @@ def latest():
     for _,length,digest in assets.values():
         require(type(length) is int and 0<length<=LIMIT and isinstance(digest,str) and
                 re.fullmatch('sha256:[0-9a-f]{64}',digest),'Missing GitHub SHA-256 digest')
-    return dict(version=tag[1:],notes=(data.get('body') or '')[:6000],assets=assets)
+    return {'version': tag[1:], 'notes': (data.get('body') or '')[:6000], 'assets': assets}
 
 def refresh():
     with c.lock('ponta-release-check'):
-        record=dict(checked=int(time.time()))
+        record={'checked': int(time.time())}
         try:
             record.update(latest())
         except Exception as exc:
@@ -77,24 +79,25 @@ def status():
     previous=''
     if PREVIOUS.is_file():
         with contextlib.suppress(Exception):
-            previous=json.loads(unpack(PREVIOUS.read_bytes())['info.json'])['versions']
+            previous=json.loads(unpack(PREVIOUS.read_bytes())[INFO_JSON])['versions']
             if version(previous)>=version(VERSION):previous=''
-    return dict(current=VERSION,latest=r.get('version',''),error=r.get('error',''),checked=r.get('checked'),notes=r.get('notes',''),
-                available=version(r.get('version','0.0.0'))>version(VERSION),previous=previous,
-                timer=c.active('pontamanager-check.timer'))
+    return {'current': VERSION, 'latest': r.get('version',''), 'error': r.get('error',''),
+            'checked': r.get('checked'), 'notes': r.get('notes',''),
+            'available': version(r.get('version','0.0.0'))>version(VERSION), 'previous': previous,
+            'timer': c.active('pontamanager-check.timer')}
 
 def plan(d):
     task=d['task']
     if task=='revert_release':
         regular(PREVIOUS)
         payload=PREVIOUS.read_bytes()
-        prior=json.loads(unpack(payload)['info.json'])['versions']
+        prior=json.loads(unpack(payload)[INFO_JSON])['versions']
         require(version(prior)<version(VERSION),'No older release')
-        return dict(current=VERSION,target=prior,archive=sha(payload))
+        return {'current': VERSION, 'target': prior, 'archive': sha(payload)}
     r=cached()
     require(version(r.get('version','0.0.0'))>version(VERSION),'No newer release')
     require(d.get('target')==r['version'],'State changed. Preview again.')
-    return dict(current=VERSION,target=r['version'],assets=r['assets'])
+    return {'current': VERSION, 'target': r['version'], 'assets': r['assets']}
 
 def verified(p):
     current=latest()
@@ -103,7 +106,7 @@ def verified(p):
     checks=download(base+ASSETS[1],256)
     _,size,manifest_digest=current['assets'][ASSETS[1]]
     require(size==len(checks) and manifest_digest=='sha256:'+sha(checks) and
-            re.fullmatch(rb'[0-9a-f]{64}  pontamanager\.zip\n',checks),'Invalid release manifest')
+            re.fullmatch(rb'[0-9a-f]{64} {2}pontamanager\.zip\n',checks),'Invalid release manifest')
     blob=download(base+ASSETS[0],LIMIT)
     require(sha(blob)==checks[:64].decode(),'SHA-256 mismatch')
     _,length,digest=current['assets'][ASSETS[0]]
@@ -114,15 +117,15 @@ def unpack(blob):
     require(len(blob)<=LIMIT,'Archive too large')
     with zipfile.ZipFile(io.BytesIO(blob)) as z:
         members=z.infolist()
-        expected={'pontamanager/'+k for k in NAMES}
+        expected={ARCHIVE_PREFIX+k for k in NAMES}
         require(len(members)==len(expected) and set(z.namelist())==expected,'Unexpected archive layout')
         require(sum(x.file_size for x in members)<=LIMIT,'Unpacked archive too large')
         for x in members:
             require(stat.S_IFMT(x.external_attr>>16) in (0,stat.S_IFREG) and x.file_size>0,'Invalid archive member')
-        return {n:z.read('pontamanager/'+n) for n in NAMES}
+        return {n:z.read(ARCHIVE_PREFIX+n) for n in NAMES}
 
 def validate(files,target):
-    info=json.loads(files['info.json'])
+    info=json.loads(files[INFO_JSON])
     require(info['name']=='pontamanager' and info['versions']==target,'Unexpected package version')
     for name in NAMES:
         if name.endswith('.py'):compile(files[name],name,'exec')
@@ -132,7 +135,7 @@ def validate(files,target):
 def snapshot():
     stream=io.BytesIO()
     with zipfile.ZipFile(stream,'w',zipfile.ZIP_DEFLATED) as z:
-        for name in NAMES:z.writestr('pontamanager/'+name,(PANEL/name).read_bytes())
+        for name in NAMES:z.writestr(ARCHIVE_PREFIX+name,(PANEL/name).read_bytes())
     blob=stream.getvalue()
     validate(unpack(blob),VERSION)
     return blob
